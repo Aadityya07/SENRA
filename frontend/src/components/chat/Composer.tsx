@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { ArrowUp, Camera, Mic, Plus, Square } from 'lucide-react'
+import { ArrowUp, Mic, Square } from 'lucide-react'
 
 type Props = {
   value: string
@@ -9,30 +9,29 @@ type Props = {
   streaming: boolean
   disabled?: boolean
   autoFocus?: boolean
+  placeholder?: string
+  /** Dictation (speech-to-text into the box). Hidden when not provided. */
+  listening?: boolean
+  onMic?: () => void
 }
 
-function PhaseTwo({ icon: Icon, label }: { icon: any; label: string }) {
-  return (
-    <div className="group relative">
-      <button type="button" disabled aria-label={`${label} (coming in Phase 2)`}
-        className="grid h-9 w-9 place-items-center rounded-full text-white/35 transition">
-        <Icon className="h-[18px] w-[18px]" />
-      </button>
-      <span className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 whitespace-nowrap rounded-md bg-white px-2 py-1 text-[11px] font-medium text-black opacity-0 shadow-lg transition group-hover:opacity-100">
-        {label} · Phase 2
-      </span>
-    </div>
-  )
-}
-
-export default function Composer({ value, onChange, onSend, onStop, streaming, disabled, autoFocus }: Props) {
+export default function Composer({ value, onChange, onSend, onStop, streaming, disabled, autoFocus, placeholder = 'Message SENRA…', listening, onMic }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null)
 
   useEffect(() => {
     const el = ref.current
     if (!el) return
-    el.style.height = '0px'
-    el.style.height = Math.min(200, el.scrollHeight) + 'px'
+    const fit = () => {
+      el.style.height = '0px'
+      el.style.height = Math.min(200, el.scrollHeight) + 'px'
+    }
+    fit()
+    // The first measurement can happen before layout settles (e.g. right after
+    // switching modes); refit whenever the box changes width.
+    let width = el.clientWidth
+    const ro = new ResizeObserver(() => { if (el.clientWidth !== width) { width = el.clientWidth; fit() } })
+    ro.observe(el)
+    return () => ro.disconnect()
   }, [value])
 
   useEffect(() => {
@@ -44,9 +43,8 @@ export default function Composer({ value, onChange, onSend, onStop, streaming, d
   return (
     <form
       onSubmit={(e) => { e.preventDefault(); if (streaming) onStop(); else if (canSend) onSend() }}
-      className="glass flex items-end gap-1 rounded-[28px] p-1.5 pl-2 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)] focus-within:border-white/20"
+      className="glass flex items-end gap-1 rounded-[28px] p-1.5 pl-4 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)] focus-within:border-white/20"
     >
-      <PhaseTwo icon={Plus} label="Attachments" />
       <textarea
         ref={ref}
         rows={1}
@@ -58,12 +56,16 @@ export default function Composer({ value, onChange, onSend, onStop, streaming, d
             if (!streaming && canSend) onSend()
           }
         }}
-        placeholder="Message SENRA…"
+        placeholder={listening ? 'Listening…' : placeholder}
         aria-label="Message SENRA"
         className="max-h-[200px] min-h-[36px] flex-1 resize-none bg-transparent px-1 py-[7px] text-[15px] leading-[22px] text-white placeholder:text-white/35 focus:outline-none"
       />
-      <PhaseTwo icon={Camera} label="Camera" />
-      <PhaseTwo icon={Mic} label="Voice" />
+      {onMic && (
+        <button type="button" onClick={onMic} aria-label={listening ? 'Stop dictation' : 'Dictate a message'} aria-pressed={listening} title="Dictate"
+          className={`grid h-9 w-9 shrink-0 place-items-center rounded-full transition ${listening ? 'bg-rose-400 text-black' : 'text-white/60 hover:bg-white/10 hover:text-white'}`}>
+          <Mic className="h-[18px] w-[18px]" />
+        </button>
+      )}
       <button
         type="submit"
         disabled={!streaming && !canSend}

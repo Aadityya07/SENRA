@@ -13,7 +13,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     user_id         TEXT PRIMARY KEY,
-    memory_enabled  INTEGER NOT NULL DEFAULT 1,
+    memory_enabled  INTEGER NOT NULL DEFAULT 0,
     preferences     TEXT NOT NULL DEFAULT '{}',
     created_at      REAL NOT NULL
 );
@@ -93,8 +93,8 @@ class Database:
         if rows:
             u = rows[0]
         else:
-            self._exec("INSERT INTO users(user_id, created_at) VALUES(?,?)", (user_id, time.time()))
-            u = {"user_id": user_id, "memory_enabled": 1, "preferences": "{}"}
+            self._exec("INSERT INTO users(user_id, memory_enabled, created_at) VALUES(?,?,?)", (user_id, 0, time.time()))
+            u = {"user_id": user_id, "memory_enabled": 0, "preferences": "{}"}
         u["preferences"] = json.loads(u["preferences"] or "{}")
         u["memory_enabled"] = bool(u["memory_enabled"])
         return u
@@ -140,6 +140,9 @@ class Database:
 
     def update_message_meta(self, mid: str, meta: dict) -> None:
         self._exec("UPDATE messages SET meta=? WHERE message_id=?", (json.dumps(meta), mid))
+
+    def update_message(self, mid: str, content: str, meta: dict) -> None:
+        self._exec("UPDATE messages SET content=?, meta=? WHERE message_id=?", (content, json.dumps(meta), mid))
 
     def get_messages(self, cid: str, limit: int | None = None) -> list[dict]:
         if limit:

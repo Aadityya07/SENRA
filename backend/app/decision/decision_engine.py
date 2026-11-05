@@ -174,15 +174,16 @@ class CompanionDecisionEngine:
                 strategy, tone = "comfort", "gentle, validating and warm"
                 avatar, voice, gesture, bg = "soft_concern", "soft_slow", "gentle_nod", "calm_dark_blue"
             priority = "emotional"
-            heavy = e in {"distressed", "grieving", "overwhelmed", "lonely", "exhausted"}
-            length = "detailed" if (i >= 0.6 or len(text) > 100 or heavy or trend.trend == "worsening") else "moderate"
-            guidance.append("Validate first. Reflect what they said in your own words before anything else.")
+            length = "detailed" if len(text) > 180 and re.search(r"\b(explain|help me understand|in detail|what should i do)\b", text, re.I) else "moderate"
+            if len(text) < 55:
+                length = "brief"
+            guidance.append("Respond to the specific situation. A short sincere reaction can be enough; do not restate their message.")
             if prefs.get("comfort_style") == "listen":
                 guidance.append("They prefer to be listened to: avoid giving advice unless asked.")
             elif prefs.get("comfort_style") == "advice":
                 guidance.append("They appreciate practical suggestions: after validating, offer one or two gentle, concrete ideas.")
             else:
-                guidance.append("Do not jump to advice. End with one gentle, open question.")
+                guidance.append("Do not jump to advice. Ask a question only if it helps this conversation.")
         elif v >= 0.3 and prev_smoothed is not None and prev_smoothed < -0.15:
             # Mood lifting after a hard moment: gently glad, not over-excited.
             strategy, priority, tone = "gentle_uplift", "emotional", "warm, gently glad and grounded"
@@ -194,14 +195,14 @@ class CompanionDecisionEngine:
             strategy, priority, tone = "celebrate", "emotional", "warm, genuinely happy and engaged"
             length = "moderate"
             avatar, voice, gesture, bg = "happy", "bright", "open_palm", "warm_amber"
-            guidance.append("Share in their good feeling sincerely, mention the specific thing they are happy about, and show curiosity about it.")
+            guidance.append("Share in their good feeling sincerely and name the specific thing they are happy about. A genuine reaction is enough; only ask about it if you truly want a detail.")
         elif trend.turns >= 2 and trend.smoothed_valence <= -0.25:
             # Neutral-sounding message, but the conversation is still emotionally heavy.
             strategy, priority, tone = "continue_support", "emotional", "gentle, attentive and warm"
             length = "moderate" if len(text) < 100 else "detailed"
             avatar, voice, gesture, bg = "soft_concern", "calm_steady", "head_tilt", "calm_dark_blue"
             guidance.append("They are still talking about something difficult from earlier. Stay with it and respond to the new detail they just shared.")
-            guidance.append("Do not jump to solutions or brainstorming yet. End with one gentle, open question.")
+            guidance.append("Do not jump to solutions or brainstorming yet. A gentle question is fine if it helps, but not required.")
         else:
             strategy, priority, tone = "converse", "conversational", "natural, friendly and curious"
             length = "brief" if len(text) < 40 else "moderate"

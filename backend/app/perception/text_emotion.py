@@ -121,6 +121,11 @@ NEGATION = re.compile(r"\b(not|never|no|isn'?t|aren'?t|don'?t|doesn'?t|didn'?t|w
 INTENSIFIERS = re.compile(r"\b(so|very|really|extremely|totally|completely|incredibly|super|too|absolutely|literally|deeply)\b", re.IGNORECASE)
 
 
+# "Everything is just GREAT", "oh perfect", "yeah right": positive words, negative meaning.
+_SARCASM_CAPS = re.compile(r"\b(?:just|so|really|oh|yeah|totally|sure)\W+(?:GREAT|PERFECT|WONDERFUL|FANTASTIC|AMAZING|LOVELY|FINE|AWESOME)\b")
+_SARCASM_PHRASE = re.compile(r"\b(?:oh|yeah)\W+(?:great|perfect|wonderful|fantastic|lovely|sure)\b|\byeah,? right\b|\bjust (?:great|perfect|wonderful|fantastic)\b", re.IGNORECASE)
+
+
 @dataclass
 class TextEmotionResult:
     modality: str
@@ -149,6 +154,22 @@ class TextEmotionResult:
             "source": self.source,
             "latency_ms": round(self.latency_ms, 1),
         }
+
+
+def apply_sarcasm(res: "TextEmotionResult", text: str, prior_valence: float | None) -> "TextEmotionResult":
+    """Flip an apparently positive reading when the phrasing is sarcastic.
+
+    Shouted praise ("just GREAT") is sarcastic on its own; milder phrases
+    ("oh great") only count when the conversation was already negative."""
+    if res.valence <= 0:
+        return res
+    if not (_SARCASM_CAPS.search(text) or (_SARCASM_PHRASE.search(text) and prior_valence is not None and prior_valence < -0.1)):
+        return res
+    ekman = {k: 0.0 for k in res.ekman}
+    ekman.update({"anger": 0.45, "sadness": 0.35, "neutral": 0.2})
+    return TextEmotionResult(res.modality, "frustrated", ekman, -max(0.35, res.valence * 0.7), max(res.arousal, 0.5),
+                             max(res.intensity, 0.5), min(res.confidence, 0.6), res.top_labels,
+                             sorted({*res.cues, "sarcasm"}), res.source + "+sarcasm", res.latency_ms)
 
 
 class TextEmotionAnalyzer:

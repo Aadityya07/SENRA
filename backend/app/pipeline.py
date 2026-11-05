@@ -30,13 +30,23 @@ from .decision.decision_engine import CompanionDecisionEngine
 from .fusion.fusion_engine import EmotionFusionEngine, FusedEmotion, ModalityReading
 from .llm.adapter import LLMAdapter, LLMError
 from .orchestration.prompt_orchestrator import PromptOrchestrator
-from .perception.text_emotion import TextEmotionAnalyzer
-from .response.humanizer import StreamRewriter, humanize
+from .perception.text_emotion import TextEmotionAnalyzer, apply_sarcasm
+from .response.humanizer import StreamRewriter, humanize, strip_trailing_offer
 from .response.response_controller import ResponseController, clean_text, has_emoji, strip_emoji
 from .safety.safety_layer import SafetyLayer
 from .storage.database import Database
 
 log = logging.getLogger("senra.pipeline")
+
+# Facial expression estimate -> weak Ekman evidence. Expressions are ambiguous
+# (people smile when nervous), so most mass stays on "neutral" and the
+# confidence is capped: the face can colour, never override, the words.
+FACE_EVIDENCE = {
+    "happy": ("joy", 0.15, 0.40),
+    "surprised": ("surprise", 0.0, 0.60),
+    "sad": ("sadness", -0.15, 0.25),
+    "angry": ("anger", -0.15, 0.55),
+}
 
 
 def make_title(text: str) -> str:
@@ -61,17 +71,35 @@ class CompanionPipeline:
 
     # ------------------------------------------------------------ analysis
     async def analyse(self, user_id: str, cid: str, text: str, history_points: list[TrackedPoint],
-                      recent_levels: list[str], user_turns: int, memory_enabled: bool) -> dict:
+                      recent_levels: list[str], user_turns: int, memory_enabled: bool,
+                      face: dict | None = None, speech: dict | None = None) -> dict:
         timings: dict[str, float] = {}
 
         t = time.perf_counter()
         text_res = await asyncio.to_thread(self.text_emotion.analyze, text)
+        prior = self._last_fused.get(cid)
+        text_res = apply_sarcasm(text_res, text, prior.valence if prior else None)
         timings["perception_ms"] = (time.perf_counter() - t) * 1000
 
         t = time.perf_counter()
         reading = ModalityReading("text", text_res.label, text_res.ekman, text_res.valence,
                                   text_res.arousal, text_res.intensity, text_res.confidence)
-        fused = self.fusion.fuse([reading], history=self._last_fused.get(cid))
+        readings = [reading]
+        if face and face["expression"] in FACE_EVIDENCE:
+            target, valence, arousal = FACE_EVIDENCE[face["expression"]]
+            ekman = {key: 0.0 for key in text_res.ekman}
+            ekman["neutral"] = 0.7
+            ekman[target] = 0.3
+            readings.append(ModalityReading("face", face["expression"], ekman, valence, arousal,
+                                            0.25, min(0.35, face["confidence"] * 0.35)))
+        fused = self.fusion.fuse(readings, history=self._last_fused.get(cid))
+        if speech and speech["confidence"] > 0:
+            # Prosody (energy, pitch movement, pace) says how activated someone
+            # sounds, not which emotion it is -- so it informs arousal only.
+            w = 0.35 * speech["confidence"]
+            fused.arousal = (1 - w) * fused.arousal + w * speech["arousal"]
+            fused.weights["speech"] = w
+            fused.modalities.append("speech")
         timings["fusion_ms"] = (time.perf_counter() - t) * 1000
 
         t = time.perf_counter()
@@ -93,11 +121,41 @@ class CompanionPipeline:
 
         return {"text_emotion": text_res, "fused": fused, "trend": trend, "risk": risk,
                 "decision": decision, "profile": profile, "memory_summary": memory_summary,
-                "timings": timings}
+                "timings": timings, "face": face, "speech": speech}
+
+    def _apply_interruption(self, history: list[dict], interrupted: dict | None,
+                            message: str) -> tuple[str | None, str]:
+        """The user cut SENRA off. Keep the transcript true to what happened:
+        an assistant reply holds only the part the user actually heard, and if
+        nothing was heard yet the user simply kept talking, so the unanswered
+        turn is folded into this one instead of being duplicated."""
+        if not interrupted or not interrupted.get("turn_id"):
+            return None, message
+        heard = " ".join(interrupted.get("heard", "").split())
+        idx = next((i for i in range(len(history) - 1, -1, -1)
+                    if history[i]["role"] == "assistant"
+                    and history[i]["meta"].get("turn_id") == interrupted["turn_id"]), None)
+        if heard:
+            if idx is not None:
+                m = history[idx]
+                meta = {**m["meta"], "interrupted": True, "full_text": m["content"]}
+                m["content"], m["meta"] = heard + " —", meta
+                self.db.update_message(m["message_id"], m["content"], meta)
+            return ('You were speaking and the user cut in after you had said: "' + heard[-300:] + '". '
+                    "Do not repeat what you already said; respond to what they say now."), message
+        if idx is not None:
+            self.db.delete_message(history.pop(idx)["message_id"])
+        if history and history[-1]["role"] == "user":
+            prev = history.pop()
+            self.db.delete_message(prev["message_id"])
+            message = f"{prev['content']} {message}".strip()
+        return None, message
 
     # --------------------------------------------------------------- turn
     async def run_turn(self, user_id: str, conversation_id: str | None, message: str,
-                       regenerate: bool = False) -> AsyncIterator[dict]:
+                       regenerate: bool = False, face: dict | None = None, speech: dict | None = None,
+                       mode: str = "text", turn_id: str | None = None,
+                       interrupted: dict | None = None) -> AsyncIterator[dict]:
         t_start = time.perf_counter()
         user = self.db.ensure_user(user_id)
         message = message.strip()
@@ -116,6 +174,7 @@ class CompanionPipeline:
             if history and history[-1]["role"] == "user":
                 message = history[-1]["content"]
                 history.pop()
+        interruption_note, message = self._apply_interruption(history, interrupted, message)
         states = self.db.get_emotional_states(cid, limit=12)
         history_points = [TrackedPoint(s["valence"], s["arousal"], s["intensity"], s["confidence"], s["emotion"])
                           for s in states]
@@ -123,7 +182,7 @@ class CompanionPipeline:
         user_turns = self.db.count_user_messages(cid) + (0 if regenerate else 1)
 
         a = await self.analyse(user_id, cid, message, history_points, recent_levels, user_turns,
-                               user["memory_enabled"])
+                               user["memory_enabled"], face, speech)
         fused, trend, risk, decision = a["fused"], a["trend"], a["risk"], a["decision"]
         self._last_fused[cid] = fused
 
@@ -136,12 +195,15 @@ class CompanionPipeline:
         else:
             stored = []
 
+        spoken = mode in ("voice", "voice_reply")
         prompt = self.orchestrator.build(message, history, fused, trend, risk, decision,
-                                         a["memory_summary"], environment_state=decision.background)
+                                         a["memory_summary"], environment_state=decision.background,
+                                         spoken=spoken, interruption_note=interruption_note,
+                                         known_name=(a["profile"] or {}).get("name"))
 
         analysis = {
             "user_message_id": user_mid,
-            "perception": {"text": a["text_emotion"].to_dict()},
+            "perception": {"text": a["text_emotion"].to_dict(), "face": a["face"], "speech": a["speech"]},
             "fusion": fused.to_dict(),
             "context": {"trend": trend.to_dict(), "memory": a["profile"], "memory_updates": stored},
             "safety": risk.to_dict(),
@@ -159,6 +221,8 @@ class CompanionPipeline:
         error = None
         allow_emoji = has_emoji(message)
         max_tokens = {"brief": 260, "moderate": 650, "detailed": 1400}[decision.length]
+        if spoken:
+            max_tokens = min(max_tokens, 500)  # nobody wants to listen to an essay
         if decision.intent == "task":
             temperature = 0.4
         elif risk.level in ("elevated", "crisis"):
@@ -192,7 +256,7 @@ class CompanionPipeline:
             # Client stopped generation: keep what was produced.
             partial = clean_text("".join(parts), allow_emoji)
             if partial:
-                self.db.add_message(cid, "assistant", partial, {"stopped": True})
+                self.db.add_message(cid, "assistant", partial, {"stopped": True, "turn_id": turn_id, "mode": mode})
                 self.db.touch_conversation(cid)
             raise
 
@@ -201,6 +265,7 @@ class CompanionPipeline:
         if rewriter is not None:
             text = humanize(text, user_name)
             raw = humanize(raw, user_name)
+        text = strip_trailing_offer(text)
         replaced = False
 
         # ------------------------------------------- safety validation
@@ -230,6 +295,8 @@ class CompanionPipeline:
             "validation": validation.to_dict(),
             "emotion": fused.emotion,
             "strategy": decision.strategy,
+            "mode": mode,
+            "turn_id": turn_id,
             "latency": {"total_ms": round(total_ms), "llm_ms": round(llm_ms),
                         "first_token_ms": round(first_token_ms or 0)},
         }

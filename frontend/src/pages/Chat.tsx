@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Activity, AlertTriangle, Check, Copy, LogOut, Menu, PenSquare, RotateCcw } from 'lucide-react'
+import { Activity, AlertTriangle, Check, Copy, LogOut, Menu, PenSquare, RotateCcw, Square, Volume2 } from 'lucide-react'
 import Orb, { type OrbMode } from '../components/Orb'
 import Ambient from '../components/Ambient'
 import Logo from '../components/Logo'
 import Markdown from '../components/chat/Markdown'
 import Composer from '../components/chat/Composer'
+import CameraPip, { type LiveFaceCue } from '../components/chat/CameraPip'
+import { CameraToggle, ModeSwitch, type Mode } from '../components/chat/ModeControls'
+import VoiceStage, { TalkControls, VoicePicker, type VoicePhase } from '../components/chat/VoiceStage'
 import Sidebar from '../components/chat/Sidebar'
 import InsightsPanel from '../components/chat/InsightsPanel'
 import SafetyCard from '../components/chat/SafetyCard'
@@ -13,7 +16,11 @@ import MemoryDialog from '../components/chat/MemoryDialog'
 import {
   api, getUserId, streamChat,
   type Analysis, type Conversation, type Done, type Fusion, type Health, type Helpline, type Palette,
+  type SpeechCue, type TtsVoice, type TurnMode,
 } from '../lib/api'
+import { speaker, type VoiceStyle } from '../lib/speaker'
+import { VoiceListener, speechRecognitionSupported } from '../lib/listener'
+import { classify, isFiller } from '../lib/turnTaking'
 
 type UIMessage = {
   id: string
@@ -26,13 +33,17 @@ type UIMessage = {
   safety?: { level: string; helplines?: Helpline[] }
   strategy?: string
   latency?: Done['latency']
+  firstAudioMs?: number
+  voice?: VoiceStyle
 }
 
-/** How long SENRA visibly "thinks" before its reply starts to appear. */
+/** How long SENRA visibly "thinks" before its reply starts to appear (chat mode). */
 const THINKING_MS = 2000
 /** Typing effect: characters revealed per tick, and tick length (≈ 200 chars/s). */
 const TYPE_CHARS_PER_TICK = 5
 const TYPE_TICK_MS = 25
+
+const TURN_MODE: Record<Mode, TurnMode> = { chat: 'text', listen: 'voice_reply', talk: 'voice' }
 
 const SUGGESTIONS = [
   { label: 'I need to vent a little', icon: '◐' },
@@ -51,11 +62,13 @@ function greeting() {
 
 const readPref = (k: string, d: boolean) => { try { const v = localStorage.getItem(k); return v == null ? d : v === '1' } catch { return d } }
 const writePref = (k: string, v: boolean) => { try { localStorage.setItem(k, v ? '1' : '0') } catch { /* storage unavailable */ } }
+const readStr = (k: string, d: string) => { try { return localStorage.getItem(k) ?? d } catch { return d } }
+const writeStr = (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* storage unavailable */ } }
 
 export default function Chat() {
   const { id: routeId } = useParams()
   const navigate = useNavigate()
-  const userId = useMemo(getUserId, [])
+  const userId = useMemo(() => getUserId(), [])
 
   const [conversations, setConversations] = useState<Conversation[]>([])
   const activeId = routeId ?? null
@@ -79,7 +92,37 @@ export default function Chat() {
   const [copied, setCopied] = useState<string | null>(null)
   const [logoutOpen, setLogoutOpen] = useState(false)
 
+  // ---- multimodal state
+  const [mode, setMode] = useState<Mode>(() => {
+    const m = readStr('senra.mode', 'chat')
+    return m === 'listen' || m === 'talk' ? m : 'chat'
+  })
+  const [cameraOn, setCameraOn] = useState(() => readPref('senra.camera', false))
+  const [voices, setVoices] = useState<TtsVoice[]>([])
+  const [voiceId, setVoiceId] = useState(() => readStr('senra.voice', ''))
+  const [speaking, setSpeaking] = useState(false)
+  const [readingId, setReadingId] = useState<string | null>(null)
+  const [micOn, setMicOn] = useState(false)
+  const [hearing, setHearing] = useState(false)
+  const [interrupted, setInterrupted] = useState(false)
+  const [caption, setCaption] = useState('')
+  const [speechTone, setSpeechTone] = useState<string | null>(null)
+  const [voiceNote, setVoiceNote] = useState<string | null>(null)
+  const [dictating, setDictating] = useState(false)
+
+  const modeRef = useRef(mode)
+  useEffect(() => { modeRef.current = mode }, [mode])
+  const faceRef = useRef<LiveFaceCue | null>(null)
+  const onFaceCue = useCallback((cue: LiveFaceCue | null) => { faceRef.current = cue }, [])
+  const streamingRef = useRef(false)
+  const turnIdRef = useRef<string | null>(null)
+  const pendingInterruptRef = useRef<{ turn_id: string; heard: string } | null>(null)
+  const duckTimerRef = useRef<number | undefined>(undefined)
+  const listenerRef = useRef<VoiceListener | null>(null)
+  const dictationRef = useRef<VoiceListener | null>(null)
+
   const abortRef = useRef<AbortController | null>(null)
+  const turnSeqRef = useRef(0)
   const skipLoadRef = useRef<string | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const stickRef = useRef(true)
@@ -97,6 +140,20 @@ export default function Chat() {
 
   useEffect(() => { refreshList() }, [refreshList])
 
+  // ------------------------------------------------------------ voice setup
+  useEffect(() => {
+    api.voices().then((v) => {
+      setVoices(v.voices)
+      setVoiceId((cur) => (v.voices.some((x) => x.id === cur) ? cur : v.default))
+    }).catch(() => {})
+    speaker.onState = (s) => {
+      setSpeaking(s === 'speaking')
+      if (s === 'idle') setReadingId(null)
+    }
+    return () => { speaker.onState = undefined; speaker.stop(); listenerRef.current?.stop(); dictationRef.current?.stop() }
+  }, [])
+  useEffect(() => { speaker.voice = voiceId || undefined }, [voiceId])
+
   // ------------------------------------------------- load a conversation
   useEffect(() => {
     const id = routeId ?? null
@@ -107,6 +164,7 @@ export default function Chat() {
     }
     if (skipLoadRef.current === id) { skipLoadRef.current = null; return }
     abortRef.current?.abort()
+    speaker.stop()
     api.conversation(userId, id).then((c) => {
       const ui: UIMessage[] = c.messages.map((m) => ({
         id: m.message_id,
@@ -116,6 +174,7 @@ export default function Chat() {
         safety: m.role === 'assistant' && m.meta?.structured?.show_helplines ? { level: m.meta.structured.safety.level } : undefined,
         strategy: m.meta?.strategy,
         latency: m.meta?.latency,
+        voice: m.meta?.structured?.voice,
       }))
       setMessages(ui)
       setAnalysis(null)
@@ -131,52 +190,100 @@ export default function Chat() {
   useEffect(() => {
     const el = scrollRef.current
     if (el && stickRef.current) el.scrollTop = el.scrollHeight
-  }, [messages])
+  }, [messages, mode])
   const onScroll = () => {
     const el = scrollRef.current
     if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120
   }
 
   // ----------------------------------------------------------------- send
-  const run = useCallback(async (text: string, regenerate = false) => {
-    const assistantId = "a_" + Date.now()
+  const run = useCallback(async (text: string, opts: { regenerate?: boolean; speech?: SpeechCue | null } = {}) => {
+    const { regenerate = false } = opts
+    const turnMode = TURN_MODE[modeRef.current]
+    const voiceOut = turnMode !== 'text'
+    const turnSeq = ++turnSeqRef.current
+    const turnId = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    const interruption = pendingInterruptRef.current
+    pendingInterruptRef.current = null
+    turnIdRef.current = turnId
+    const assistantId = 'a_' + turnId
+
     setMessages((prev) => {
-      const base = regenerate ? prev.slice(0, prev.map((m) => m.role).lastIndexOf('user') + 1) : [...prev, { id: 'u_' + Date.now(), role: 'user' as const, content: text }]
+      let list = prev
+      let userText = text
+      if (interruption) {
+        // Mirror what the backend does with an interrupted reply.
+        const idx = list.findIndex((m) => m.id === 'a_' + interruption.turn_id)
+        if (idx >= 0 && interruption.heard) {
+          list = list.map((m, i) => (i === idx ? { ...m, content: interruption.heard + ' —', streaming: false } : m))
+        } else if (!interruption.heard) {
+          // Nothing was heard yet: the user simply kept talking.
+          if (idx >= 0) list = list.filter((_, i) => i !== idx)
+          const last = list[list.length - 1]
+          if (last?.role === 'user') { userText = `${last.content} ${text}`.trim(); list = list.slice(0, -1) }
+        }
+      }
+      const base = regenerate ? list.slice(0, list.map((m) => m.role).lastIndexOf('user') + 1) : [...list, { id: 'u_' + turnId, role: 'user' as const, content: userText }]
       return [...base, { id: assistantId, role: 'assistant', content: '', streaming: true, stage: 'listening' }]
     })
     stickRef.current = true
     setStreaming(true)
+    streamingRef.current = true
     setOrbMode('thinking')
     setDone(null)
+    setInterrupted(false)
+    setVoiceNote(null)
     const ctrl = new AbortController()
     abortRef.current = ctrl
     const convId = activeIdRef.current
-    const patch = (fn: (m: UIMessage) => UIMessage) => setMessages((prev) => prev.map((m) => (m.id === assistantId ? fn(m) : m)))
+    const patch = (fn: (m: UIMessage) => UIMessage) => {
+      if (turnSeq !== turnSeqRef.current) return
+      setMessages((prev) => prev.map((m) => (m.id === assistantId ? fn(m) : m)))
+    }
 
-    // Thinking phase: SENRA takes a moment before it starts to answer. Tokens
-    // are queued and then "typed" out at a steady pace, so the writing effect
-    // is kept even when most of the reply was generated during the pause.
-    let thinking = true
+    // Voice modes: the reply is spoken sentence by sentence as it streams.
+    // When the safety layer flags risk, nothing is spoken until the full,
+    // validated reply is ready.
+    let holdSpeech = false
+    let style: VoiceStyle | undefined
+    const t0 = performance.now()
+    if (voiceOut) {
+      speaker.begin()
+      speaker.onFirstAudio = () => {
+        if (turnSeq !== turnSeqRef.current) return
+        const ms = Math.round(performance.now() - t0)
+        console.info('[senra:voice] first audio after', ms, 'ms')
+        patch((m) => ({ ...m, firstAudioMs: ms }))
+      }
+    }
+
+    // Chat mode: SENRA takes a moment before it starts to answer. Tokens are
+    // queued and then "typed" out at a steady pace.
+    let thinking = !voiceOut
     let streamEnded = false
     let queue = ''
     let doneData: Done | null = null
     let finishTyping: () => void = () => {}
     const typingDone = new Promise<void>((resolve) => { finishTyping = resolve })
-    const typer = setInterval(() => {
-      if (thinking) return
-      if (queue) {
-        // Speed up gently when a long backlog is waiting.
-        const n = Math.max(TYPE_CHARS_PER_TICK, Math.ceil(queue.length / 120))
-        const piece = queue.slice(0, n)
-        queue = queue.slice(n)
-        setOrbMode('speaking')
-        patch((m) => ({ ...m, content: m.content + piece }))
-      } else if (streamEnded) {
-        clearInterval(typer)
-        finishTyping()
-      }
-    }, TYPE_TICK_MS)
-    setTimeout(() => { thinking = false }, THINKING_MS)
+    if (voiceOut) finishTyping()
+    else {
+      const typer = setInterval(() => {
+        if (turnSeq !== turnSeqRef.current) { clearInterval(typer); finishTyping(); return }
+        if (thinking) return
+        if (queue) {
+          // Speed up gently when a long backlog is waiting.
+          const n = Math.max(TYPE_CHARS_PER_TICK, Math.ceil(queue.length / 120))
+          const piece = queue.slice(0, n)
+          queue = queue.slice(n)
+          setOrbMode('speaking')
+          patch((m) => ({ ...m, content: m.content + piece }))
+        } else if (streamEnded) {
+          clearInterval(typer)
+          finishTyping()
+        }
+      }, TYPE_TICK_MS)
+      setTimeout(() => { thinking = false }, THINKING_MS)
+    }
     ctrl.signal.addEventListener('abort', () => {
       // Stop pressed: show what has arrived immediately.
       thinking = false
@@ -187,10 +294,14 @@ export default function Chat() {
       }
     })
 
+    const face = faceRef.current && Date.now() - faceRef.current.at < 2000 && faceRef.current.confidence > 0.2
+      ? { expression: faceRef.current.expression, confidence: faceRef.current.confidence } : undefined
     await streamChat(
-      { user_id: userId, conversation_id: convId, message: text, regenerate },
+      { user_id: userId, conversation_id: convId, message: text, regenerate, mode: turnMode, turn_id: turnId,
+        face, speech: opts.speech ?? null, interrupted: interruption },
       {
         onMeta: ({ conversation_id }) => {
+          if (turnSeq !== turnSeqRef.current) return
           if (conversation_id !== convId) {
             activeIdRef.current = conversation_id
             skipLoadRef.current = conversation_id
@@ -198,45 +309,187 @@ export default function Chat() {
           }
         },
         onAnalysis: (a) => {
+          if (turnSeq !== turnSeqRef.current) return
           setAnalysis(a)
           setPalette(a.decision.palette)
           setPaletteName(a.decision.background)
+          style = a.decision.voice
+          if (voiceOut) {
+            speaker.setStyle(a.decision.voice)
+            holdSpeech = a.safety.level === 'crisis' || a.safety.level === 'elevated'
+          }
           setMessages((prev) => {
             const lastUser = prev.map((m) => m.role).lastIndexOf('user')
             return prev.map((m, i) => (i === lastUser ? { ...m, emotion: a.fusion } : m.id === assistantId
-              ? { ...m, stage: 'composing', strategy: a.decision.strategy, safety: a.safety.level === 'crisis' || a.safety.level === 'elevated' ? { level: a.safety.level, helplines: a.safety.helplines } : undefined }
+              ? { ...m, stage: 'composing', strategy: a.decision.strategy, voice: a.decision.voice, safety: a.safety.level === 'crisis' || a.safety.level === 'elevated' ? { level: a.safety.level, helplines: a.safety.helplines } : undefined }
               : m))
           })
         },
-        onToken: (t) => { queue += t },
-        onDone: (d) => { doneData = d },
-        onError: (msg) => patch((m) => ({ ...m, streaming: false, error: msg })),
+        onToken: (t) => {
+          if (turnSeq !== turnSeqRef.current) return
+          if (!voiceOut) { queue += t; return }
+          patch((m) => ({ ...m, content: m.content + t }))
+          if (!holdSpeech) speaker.push(t)
+        },
+        onDone: (d) => { if (turnSeq === turnSeqRef.current) doneData = d },
+        onError: (msg) => {
+          patch((m) => ({ ...m, streaming: false, error: msg }))
+          if (voiceOut && turnSeq === turnSeqRef.current) { speaker.stop(); setVoiceNote(msg) }
+        },
       },
       ctrl.signal,
     )
     streamEnded = true
     await typingDone
+    if (turnSeq !== turnSeqRef.current) return
     if (doneData) {
       const d: Done = doneData
       setDone(d)
       patch((m) => ({ ...m, content: d.text, streaming: false, latency: d.latency }))
       refreshList()
+      if (voiceOut && !ctrl.signal.aborted) {
+        if (holdSpeech) speaker.say(d.text, d.structured.voice ?? style)
+        else speaker.end()
+      }
+    } else if (voiceOut && !ctrl.signal.aborted) {
+      speaker.end()
     }
     patch((m) => (m.streaming ? { ...m, streaming: false } : m))
     setStreaming(false)
+    streamingRef.current = false
     setOrbMode('idle')
     abortRef.current = null
   }, [navigate, refreshList, userId])
+
+  /** The user took the floor: stop talking, stop generating, remember what they heard. */
+  const bargeIn = useCallback(() => {
+    if (!(streamingRef.current || speaker.active) || !turnIdRef.current) return
+    const heard = speaker.heard()
+    pendingInterruptRef.current = { turn_id: turnIdRef.current, heard }
+    console.info('[senra:turn] interruption', { heard_words: heard ? heard.split(/\s+/).length : 0 })
+    window.clearTimeout(duckTimerRef.current)
+    speaker.stop()
+    abortRef.current?.abort()
+    setInterrupted(true)
+  }, [])
+
+  // Stable handles for the long-lived listener callbacks.
+  const runRef = useRef(run)
+  const bargeInRef = useRef(bargeIn)
+  useEffect(() => { runRef.current = run; bargeInRef.current = bargeIn }, [run, bargeIn])
+
+  // ------------------------------------------------------- talk mode
+  const startTalk = useCallback(async () => {
+    if (listenerRef.current?.running) return
+    if (!speechRecognitionSupported()) { setVoiceNote('Talk mode needs Chrome or Edge — their speech recognition powers it.'); return }
+    const busy = () => streamingRef.current || speaker.active
+    const listener = new VoiceListener({
+      onActive: setMicOn,
+      onError: (msg) => setVoiceNote(msg),
+      onSpeech: (text) => {
+        if (!busy()) { setHearing(true); setCaption(text); return }
+        const verdict = classify(text, speaker.replyText())
+        if (verdict === 'echo') { listener.reset(); return }       // SENRA hearing herself
+        if (verdict === 'backchannel') return                       // "mhm" — keep talking
+        if (verdict === 'interrupt') { bargeInRef.current(); setHearing(true); setCaption(text); return }
+        // One or two unclear words: lower the voice and see whether more follows.
+        speaker.duck(true)
+        window.clearTimeout(duckTimerRef.current)
+        duckTimerRef.current = window.setTimeout(() => speaker.duck(false), 1500)
+      },
+      onTurn: (text, prosody) => {
+        setHearing(false)
+        if (busy()) {
+          const verdict = classify(text, speaker.replyText())
+          if (verdict === 'echo' || verdict === 'backchannel') { speaker.duck(false); return }
+          bargeInRef.current()
+        } else if (isFiller(text)) {
+          setCaption('')
+          return
+        }
+        setCaption(text)
+        if (prosody) setSpeechTone(prosody.label)
+        void runRef.current(text, { speech: prosody })
+      },
+    })
+    listenerRef.current = listener
+    setVoiceNote(null)
+    await listener.start()
+  }, [])
+  const stopTalk = useCallback(() => {
+    listenerRef.current?.stop()
+    listenerRef.current = null
+    setMicOn(false)
+    setHearing(false)
+  }, [])
+
+  useEffect(() => {
+    if (mode === 'talk') void startTalk()
+    else stopTalk()
+  }, [mode, startTalk, stopTalk])
+
+  // ------------------------------------------------------------ actions
+  const changeMode = (m: Mode) => {
+    if (m === mode) return
+    speaker.unlock()
+    speaker.stop()
+    pendingInterruptRef.current = null
+    dictationRef.current?.stop()
+    setCaption(''); setInterrupted(false); setVoiceNote(null); setSpeechTone(null)
+    writeStr('senra.mode', m)
+    setMode(m)
+  }
+  const toggleCamera = (v: boolean) => { writePref('senra.camera', v); setCameraOn(v) }
+  const changeVoice = (id: string) => {
+    writeStr('senra.voice', id)
+    setVoiceId(id)
+    speaker.unlock()
+    speaker.say('Hi, this is how I sound now.', { rate: 1 })
+  }
 
   const send = (text?: string) => {
     const t = (text ?? input).trim()
     if (!t || streaming) return
     setInput('')
+    speaker.unlock()
+    dictationRef.current?.stop()
+    if (mode === 'listen') { bargeIn(); setCaption(t) } else speaker.stop()
     run(t)
   }
-  const stop = () => abortRef.current?.abort()
-  const regenerate = () => { if (!streaming) run('', true) }
+  const stop = () => { if (mode === 'chat') abortRef.current?.abort(); else bargeIn() }
+  const regenerate = () => { if (!streaming) run('', { regenerate: true }) }
+
+  const toggleDictation = () => {
+    if (dictationRef.current?.running) { dictationRef.current.stop(); return }
+    if (!speechRecognitionSupported()) { setVoiceNote('Dictation needs Chrome or Edge.'); return }
+    speaker.stop()
+    const before = input ? input.trimEnd() + ' ' : ''
+    const d = new VoiceListener({
+      onActive: setDictating,
+      onError: (msg) => setVoiceNote(msg),
+      onSpeech: (text) => setInput(before + text),
+      onTurn: (text) => { setInput(before + text); d.stop() },
+    })
+    dictationRef.current = d
+    setVoiceNote(null)
+    void d.start()
+  }
+
+  const readAloud = (m: UIMessage) => {
+    speaker.unlock()
+    if (readingId === m.id) { speaker.stop(); return }
+    speaker.say(m.content, m.voice ?? { rate: 1 })
+    setReadingId(m.id)
+  }
+
+  const resetVoice = () => {
+    speaker.stop()
+    pendingInterruptRef.current = null
+    setCaption(''); setInterrupted(false); setVoiceNote(null)
+  }
   const newChat = () => {
+    turnSeqRef.current++
+    resetVoice()
     abortRef.current?.abort()
     activeIdRef.current = null
     setSidebar(false)
@@ -244,6 +497,8 @@ export default function Chat() {
     navigate('/chat')
   }
   const logout = () => {
+    turnSeqRef.current++
+    resetVoice(); stopTalk(); dictationRef.current?.stop(); setCameraOn(false)
     abortRef.current?.abort()
     activeIdRef.current = null
     setLogoutOpen(false)
@@ -268,6 +523,21 @@ export default function Chat() {
 
   const empty = messages.length === 0
   const lastAssistantIdx = messages.map((m) => m.role).lastIndexOf('assistant')
+  const lastAssistant = lastAssistantIdx >= 0 ? messages[lastAssistantIdx] : undefined
+  const voiceMode = mode !== 'chat'
+
+  const phase: VoicePhase = speaking ? 'speaking'
+    : streaming ? 'thinking'
+      : interrupted ? 'interrupted'
+        : mode === 'talk' && hearing ? 'hearing'
+          : mode === 'talk' && micOn ? 'listening' : 'idle'
+  const stageOrb: OrbMode = phase === 'speaking' ? 'speaking' : phase === 'thinking' ? 'thinking' : phase === 'listening' || phase === 'hearing' ? 'listening' : 'idle'
+  const headerOrb = voiceMode ? stageOrb : orbMode
+  const stageLevel = useCallback(() => (speaker.speaking ? speaker.level() : (listenerRef.current?.level() ?? 0)), [])
+  const micLevel = useCallback(() => listenerRef.current?.level() ?? 0, [])
+  const status = voiceMode
+    ? { speaking: 'Speaking…', thinking: 'Thinking…', hearing: 'Listening…', listening: 'Listening…', interrupted: 'Listening…', idle: 'AI Companion' }[phase]
+    : dictating ? 'Listening…' : speaking ? 'Speaking…' : streaming ? (orbMode === 'thinking' ? 'Thinking…' : 'Responding…') : 'AI Companion'
 
   return (
     <div className="flex h-[100dvh] overflow-hidden text-white">
@@ -279,7 +549,7 @@ export default function Chat() {
         <Sidebar
           conversations={conversations}
           activeId={activeId}
-          onSelect={(id) => { activeIdRef.current = id; setSidebar(false); navigate(`/chat/${id}`) }}
+          onSelect={(id) => { activeIdRef.current = id; setSidebar(false); resetVoice(); navigate(`/chat/${id}`) }}
           onNew={newChat}
           onDelete={async (id) => { await api.deleteConversation(userId, id); refreshList(); if (id === activeIdRef.current) newChat() }}
           onRename={async (id, title) => { await api.renameConversation(userId, id, title); refreshList() }}
@@ -291,32 +561,38 @@ export default function Chat() {
 
       {/* main column */}
       <main className="relative flex min-w-0 flex-1 flex-col">
-        <header className="flex items-center gap-2 px-3 pb-2 pt-3 sm:px-5">
-          <button onClick={() => setSidebar(true)} className="grid h-10 w-10 place-items-center rounded-full bg-white/[0.06] ring-1 ring-white/10 lg:hidden" aria-label="Open conversations">
+        <header className="relative z-30 flex items-center gap-2 px-3 pb-2 pt-3 sm:px-5">
+          <button onClick={() => setSidebar(true)} className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white/[0.06] ring-1 ring-white/10 lg:hidden" aria-label="Open conversations">
             <Menu className="h-[18px] w-[18px]" />
           </button>
-          <div className="mx-auto flex items-center gap-2.5 rounded-full bg-white/[0.06] py-1.5 pl-1.5 pr-4 ring-1 ring-white/10 backdrop-blur">
+          <div className="hidden items-center gap-2.5 rounded-full bg-white/[0.06] py-1.5 pl-1.5 pr-4 ring-1 ring-white/10 backdrop-blur sm:flex">
             <span className="relative grid h-8 w-8 place-items-center overflow-hidden rounded-full bg-black">
-              {empty ? <Logo className="h-6 w-6" /> : <Orb mode={orbMode} palette={paletteName} detail="low" className="absolute -inset-2 h-12 w-12" />}
+              {empty && !voiceMode ? <Logo className="h-6 w-6" /> : <Orb mode={headerOrb} palette={paletteName} detail="low" className="absolute -inset-2 h-12 w-12" />}
             </span>
             <span className="leading-tight">
               <span className="block text-[13.5px] font-medium">SENRA</span>
-              <span className="block text-[11px] text-white/45">
-                {streaming ? (orbMode === 'thinking' ? 'Sensing how you feel…' : 'Responding…') : 'AI Companion'}
-              </span>
+              <span className="block text-[11px] text-white/45">{status}</span>
             </span>
           </div>
-          <button onClick={newChat} className="grid h-10 w-10 place-items-center rounded-full bg-white/[0.06] ring-1 ring-white/10 lg:hidden" aria-label="New conversation">
-            <PenSquare className="h-[17px] w-[17px]" />
-          </button>
+          <div className="flex-1" />
+          <ModeSwitch mode={mode} onChange={changeMode} />
+          <CameraToggle on={cameraOn} onChange={toggleCamera} />
           <button onClick={toggleInsights} aria-pressed={insights}
             className={`hidden h-10 items-center gap-2 rounded-full px-3.5 text-[13px] ring-1 transition lg:flex ${insights ? 'bg-white text-black ring-white' : 'bg-white/[0.06] text-white/75 ring-white/10 hover:bg-white/10'}`}>
             <Activity className="h-4 w-4" /> Insights
           </button>
-          <button onClick={toggleInsights} aria-label="Toggle insights" className={`grid h-10 w-10 place-items-center rounded-full ring-1 lg:hidden ${insights ? 'bg-white text-black ring-white' : 'bg-white/[0.06] ring-white/10'}`}>
+          <button onClick={toggleInsights} aria-label="Toggle insights" className={`grid h-10 w-10 shrink-0 place-items-center rounded-full ring-1 lg:hidden ${insights ? 'bg-white text-black ring-white' : 'bg-white/[0.06] ring-white/10'}`}>
             <Activity className="h-[17px] w-[17px]" />
           </button>
+          <button onClick={newChat} className="hidden h-10 w-10 shrink-0 place-items-center rounded-full bg-white/[0.06] ring-1 ring-white/10 sm:grid lg:hidden" aria-label="New conversation">
+            <PenSquare className="h-[17px] w-[17px]" />
+          </button>
         </header>
+
+        {/* live camera (all modes) */}
+        <div className="pointer-events-none absolute right-3 top-[64px] z-20 sm:right-5">
+          <CameraPip enabled={cameraOn} onCue={onFaceCue} onClose={() => toggleCamera(false)} />
+        </div>
 
         {llmProblem && (
           <div className="mx-auto mt-1 flex w-[calc(100%-2rem)] max-w-3xl items-center gap-2 rounded-xl border border-amber-400/25 bg-amber-400/[0.07] px-3.5 py-2.5 text-[13px] text-amber-100">
@@ -324,9 +600,23 @@ export default function Chat() {
           </div>
         )}
 
-        {/* messages / empty state */}
+        {/* messages / stage */}
         <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto">
-          {empty ? (
+          {voiceMode ? (
+            <VoiceStage
+              mode={mode}
+              phase={phase}
+              orbMode={stageOrb}
+              palette={paletteName}
+              level={stageLevel}
+              empty={empty}
+              caption={caption}
+              speechTone={speechTone}
+              note={voiceNote}
+              safety={lastAssistant?.safety && !lastAssistant.streaming ? lastAssistant.safety : undefined}
+              onOrbTap={speaking || streaming ? bargeIn : mode === 'talk' && !micOn ? () => { speaker.unlock(); void startTalk() } : undefined}
+            />
+          ) : empty ? (
             <div className="mx-auto flex h-full max-w-3xl flex-col items-center justify-center px-4 pb-6 text-center">
               <div className="w-[min(64vw,300px)] animate-float sm:w-[320px]">
                 <Orb mode={orbMode} palette={paletteName} className="aspect-square w-full" />
@@ -353,6 +643,7 @@ export default function Chat() {
                     <span className="mt-1.5 flex items-center gap-1.5 pr-1 font-mono text-[10.5px] text-white/40">
                       <span className="h-1.5 w-1.5 rounded-full bg-[var(--env-accent)]" />
                       sensed {m.emotion.emotion} · {m.emotion.intensity_level} · {(m.emotion.confidence * 100).toFixed(0)}%
+                      {m.emotion.modalities.length > 1 && ` · ${m.emotion.modalities.join('+')}`}
                     </span>
                   )}
                 </div>
@@ -380,6 +671,9 @@ export default function Chat() {
                         <button onClick={() => copy(m)} className="rounded-md p-1.5 hover:bg-white/5 hover:text-white" aria-label="Copy reply">
                           {copied === m.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                         </button>
+                        <button onClick={() => readAloud(m)} className={`rounded-md p-1.5 hover:bg-white/5 hover:text-white ${readingId === m.id ? 'text-white' : ''}`} aria-label={readingId === m.id ? 'Stop reading' : 'Read aloud'}>
+                          {readingId === m.id ? <Square className="h-3.5 w-3.5 fill-current" /> : <Volume2 className="h-3.5 w-3.5" />}
+                        </button>
                         {i === lastAssistantIdx && (
                           <button onClick={regenerate} disabled={streaming} className="rounded-md p-1.5 hover:bg-white/5 hover:text-white" aria-label="Regenerate reply">
                             <RotateCcw className="h-3.5 w-3.5" />
@@ -387,7 +681,7 @@ export default function Chat() {
                         )}
                         {insights && m.strategy && (
                           <span className="ml-1 font-mono text-[10.5px] text-white/35">
-                            {m.strategy.replace(/_/g, ' ')}{m.latency ? ` · ${(m.latency.total_ms / 1000).toFixed(1)}s` : ''}
+                            {m.strategy.replace(/_/g, ' ')}{m.latency ? ` · ${(m.latency.total_ms / 1000).toFixed(1)}s` : ''}{m.firstAudioMs ? ` · voice ${(m.firstAudioMs / 1000).toFixed(1)}s` : ''}
                           </span>
                         )}
                       </div>
@@ -399,12 +693,35 @@ export default function Chat() {
           )}
         </div>
 
-        {/* composer */}
+        {/* input */}
         <div className="px-3 pb-[max(12px,env(safe-area-inset-bottom))] pt-1 sm:px-6">
           <div className="mx-auto max-w-3xl">
-            <Composer value={input} onChange={setInput} onSend={() => send()} onStop={stop} streaming={streaming} autoFocus />
+            {mode === 'chat' && voiceNote && <p className="mb-2 text-center text-xs text-white/55">{voiceNote}</p>}
+            {mode === 'talk' ? (
+              <TalkControls micOn={micOn} speaking={speaking} level={micLevel} onStopSpeaking={bargeIn}
+                onMic={() => { speaker.unlock(); if (micOn) stopTalk(); else void startTalk() }}>
+                <VoicePicker voices={voices} value={voiceId} onChange={changeVoice} />
+              </TalkControls>
+            ) : (
+              <>
+                {mode === 'listen' && (
+                  <div className="mb-2 flex items-center justify-center gap-2">
+                    <VoicePicker voices={voices} value={voiceId} onChange={changeVoice} />
+                    {speaking && (
+                      <button type="button" onClick={bargeIn} className="flex h-9 items-center gap-1.5 rounded-full bg-white/[0.06] px-3 text-[12.5px] text-white/75 ring-1 ring-white/10 hover:bg-white/10">
+                        <Square className="h-3 w-3 fill-current" /> Stop
+                      </button>
+                    )}
+                  </div>
+                )}
+                <Composer value={input} onChange={setInput} onSend={() => send()} onStop={stop} streaming={streaming} autoFocus
+                  placeholder={mode === 'listen' ? 'Type, and SENRA will answer out loud…' : undefined}
+                  listening={mode === 'chat' ? dictating : undefined} onMic={mode === 'chat' ? toggleDictation : undefined} />
+              </>
+            )}
             <p className="mt-2 text-center text-[11px] leading-snug text-white/35">
               SENRA is an AI companion, not a therapist. In crisis? Call <a href="tel:14416" className="underline hover:text-white/70">Tele-MANAS 14416</a> or <a href="tel:112" className="underline hover:text-white/70">112</a>.
+              {mode === 'talk' && <span className="block text-white/25">Speech is transcribed by your browser’s speech service; SENRA never records audio.</span>}
             </p>
           </div>
         </div>

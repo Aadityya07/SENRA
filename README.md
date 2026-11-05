@@ -4,7 +4,7 @@
 
 SENRA is a final-year project (Department of AI & DS, PVGCOE Nashik) that investigates whether an AI that perceives emotional cues — and adapts its words, tone, voice, avatar and environment to them — creates a stronger sense of *emotional presence* than a conventional chatbot.
 
-**This repository contains Phase 1: the emotionally intelligent conversational core.** It runs fully locally: a GoEmotions RoBERTa model for emotion perception and **Gemma 3n E2B** (Google's 2B-effective-parameter Gemma) through Ollama for language generation.
+**This repository contains the Phase 1 conversational core and Phase 2: voice and camera.** SENRA can be used in three modes (chat, voice reply, hands-free talk), speaks with a natural neural female voice, and reads facial expression cues locally in the browser. The text model and **Gemma 3n E2B** run locally. Speech recognition uses the browser's speech service (Chrome / Edge), and the default voice uses Microsoft's online neural voices.
 
 > SENRA is an AI companion — not a therapist, diagnostic tool or medical service.
 
@@ -49,7 +49,7 @@ Structured Response + Response Controller → Feedback & Actuation (environment 
 
 | Architecture block | Code | Phase 1 status |
 |---|---|---|
-| Input Layer — Text | `frontend/src/components/chat/Composer.tsx` | ✅ (camera/mic shown as Phase 2) |
+| Input Layer — Text | `frontend/src/components/chat/Composer.tsx` | ✅ text + dictation |
 | Text Emotion Analysis | `backend/app/perception/text_emotion.py` | ✅ RoBERTa (GoEmotions, 28 labels) + lexicon, projected to Ekman + valence/arousal |
 | Emotion Fusion Engine | `backend/app/fusion/fusion_engine.py` | ✅ confidence-weighted late fusion, JS-divergence agreement, history prior — speech/face plug into the same interface |
 | Emotional State Tracker | `backend/app/context/state_tracker.py` | ✅ confidence-weighted EMA, trend (improving/stable/worsening) |
@@ -61,7 +61,13 @@ Structured Response + Response Controller → Feedback & Actuation (environment 
 | Humanizer | `backend/app/response/humanizer.py` | ✅ removes robotic/therapy-speak phrasing and name overuse, stream-safe |
 | Structured Companion Response / Response Controller | `backend/app/response/response_controller.py` | ✅ speech + tone + voice + expression + gesture + background |
 | Environmental Feedback Engine | `frontend/src/components/Ambient.tsx`, `Orb.tsx` | ✅ slow (~12 s) background transitions, orb colour/motion |
-| Speech / facial emotion, TTS, avatar | — | Phase 2 / Phase 3 |
+| Conversation modes | `frontend/src/components/chat/ModeControls.tsx`, `VoiceStage.tsx` | ✅ Chat · Voice reply · Talk, camera on/off switch |
+| Camera Manager + Facial Perception | `frontend/src/components/chat/CameraPip.tsx` | ✅ local MediaPipe blendshapes → happy / surprised / sad / tense / neutral, per-user baseline, smoothing |
+| Audio Input + Speech Recognition + prosody | `frontend/src/lib/listener.ts` | ✅ continuous recognition, end-of-turn detection, loudness / pitch / pace → arousal |
+| Interruption Manager | `frontend/src/lib/turnTaking.ts`, `Chat.tsx` (`bargeIn`) | ✅ echo vs backchannel vs real interruption, voice ducking, heard-text recovery |
+| Audio Playback Manager | `frontend/src/lib/speaker.ts` | ✅ sentence-streamed neural TTS, live level for the talking orb |
+| TTS Adapter | `backend/app/voice/tts.py` | ✅ edge (default, free) · ElevenLabs · OpenAI, subtle emotion-aware prosody |
+| Avatar | — | Phase 3 |
 
 The whole turn is coordinated by `backend/app/pipeline.py`.
 
@@ -85,6 +91,9 @@ Internally every turn produces a rich state (never shown to the user unless the 
 | Backend | Python · FastAPI · Server-Sent Events (token streaming) |
 | Text emotion | Hugging Face Transformers · PyTorch · `SamLowe/roberta-base-go_emotions` |
 | LLM | Gemma 3n E2B (`gemma3n:e2b`) via Ollama — local, private, GPU-accelerated (Gemma 2 2B also supported) |
+| Voice | `edge-tts` neural voices (Ava, Emma, Neerja, Sonia, Jenny) · optional ElevenLabs / OpenAI TTS |
+| Vision | MediaPipe Face Landmarker (WASM, in-browser) |
+| Speech-to-text | Web Speech API (Chrome / Edge) |
 | Storage | SQLite (schema mirrors the planned PostgreSQL design) |
 
 ---
@@ -121,6 +130,27 @@ Open <http://localhost:5173>. The first reply after a cold start takes a few ext
 | `SENRA_LLM_TEMPERATURE` | `0.7` | Sampling temperature (tasks use 0.4, risk turns 0.5) |
 | `SENRA_ENABLE_TRANSFORMER` | `1` | `0` = lexicon-only emotion analysis |
 | `SENRA_SESSION_NUDGE_AFTER` | `30` | Gentle "take a break / reach out" nudge every N messages |
+| `SENRA_TTS_PROVIDER` | `edge` | `edge` (free neural voices), `elevenlabs` or `openai` |
+| `ELEVENLABS_API_KEY` / `ELEVENLABS_VOICE_ID` | — | Needed for `elevenlabs` |
+| `OPENAI_API_KEY` / `SENRA_OPENAI_TTS_VOICE` | — / `shimmer` | Needed for `openai` |
+
+---
+
+## Conversation modes
+
+Switch modes with the control in the top bar. The **Camera** switch next to it works in every mode.
+
+| Mode | You | SENRA | Screen |
+|---|---|---|---|
+| **Chat** | type (or dictate with the mic) | text | the conversation, with a read-aloud button on each reply |
+| **Voice reply** | type | speaks; no text shown | the orb, animated by her voice |
+| **Talk** | speak, hands-free | speaks | the orb + your live words; interrupt her any time |
+
+Every mode is stored in the same conversation, so switching to **Chat** shows the transcript of a voice session.
+
+**Camera:** the preview appears top-right. SENRA first learns your resting face for about a second, then shows the estimated expression and a signal-strength bar. Video never leaves the browser; only a smoothed `{expression, confidence}` cue is sent with each message, and it is weighted lightly so a smile can never override what you say.
+
+**Talking with SENRA (Talk mode):** use Chrome or Edge and allow the microphone. Pause as long as you like; she replies after you finish a thought. "Mhm" or "yeah" while she talks won't stop her. "Wait", "hold on" or a real sentence will: she stops and listens, and remembers only what you actually heard. Headphones work best; with speakers, browser echo cancellation plus an echo check stop her from hearing herself.
 
 ---
 
@@ -129,7 +159,9 @@ Open <http://localhost:5173>. The first reply after a cold start takes a few ext
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/health` | LLM + emotion-model status |
-| `POST` | `/api/chat` | SSE stream: `meta` → `analysis` → `token`… → `done` |
+| `POST` | `/api/chat` | SSE stream: `meta` → `analysis` → `token`… → `done`. Optional body fields: `mode` (`text`/`voice_reply`/`voice`), `turn_id`, `face`, `speech`, `interrupted {turn_id, heard}` |
+| `POST` | `/api/tts` | `{text, voice?, style?}` → MP3 (neural voice) |
+| `GET` | `/api/tts/voices` | Available voices + default |
 | `POST` | `/api/analyze` | Perception + safety only (for evaluation) |
 | `GET` | `/api/users/{uid}/conversations` | Conversation history |
 | `GET/PATCH/DELETE` | `/api/conversations/{id}?user_id=` | Read / rename / delete |
@@ -165,8 +197,8 @@ Runs scripted scenarios (greeting, loneliness → recovery, exam stress + task, 
 
 ## Roadmap
 
-- **Phase 1 — Chat + emotional intelligence** ✅ *(this repository)*
-- **Phase 2 — Voice & camera:** faster-whisper ASR, wav2vec2/WavLM speech emotion, MediaPipe + DeepFace facial emotion, multimodal fusion, emotion-adaptive TTS
+- **Phase 1 — Chat + emotional intelligence** ✅
+- **Phase 2 — Voice & camera:** three conversation modes, neural voice, interruption handling, facial and prosody cues. See the [Phase 2 report](PHASE2_REPORT.md) for what is tested and what's left.
 - **Phase 3 — Embodied avatar:** VRoid/VRM avatar in Unity (UniVRM), uLipSync lip-sync, expressions, gaze, gestures, environment lighting
 
 ## Team

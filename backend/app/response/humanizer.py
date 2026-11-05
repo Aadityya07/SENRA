@@ -27,6 +27,8 @@ RULES: list[Rule] = [
      lambda m: _cap(m.group(1))),
     (re.compile(r"\bit sounds like (you're|you are|you've|you have|you|this|that|it|things|everything)\b"),
      lambda m: m.group(1)),
+    (re.compile(r"\bIt sounds like\b"), "That's"),
+    (re.compile(r"\bit sounds like\b"), "that's"),
     (re.compile(r"\bI hear you saying that\b"), "I'm really listening"),
     (re.compile(r"\bI hear (?:that )?you(?:'re| are)\b"), "you're"),
     (re.compile(r"\bI hear (?:that )?you\b(?=\s+\w+ed\b)"), "you"),
@@ -81,6 +83,26 @@ def _fix_name(text: str, name: str) -> str:
     return text
 
 
+# Small models invent a name for the user ("That's great, Alex!"). When no
+# name is known, a vocative right before end punctuation is dropped.
+_INVENTED_VOCATIVE = re.compile(r",\s+(?!I\b|SENRA\b)[A-Z][a-z]{2,}(?=\s*[!?.])")
+# Stock openers that make every reply start the same way. Only removed when
+# more text follows, so a reply is never emptied.
+_STOCK_OPENER = re.compile(
+    r"^\s*(?:(?:That[’']s|That is|What) (?:so |really |absolutely )?(?:wonderful|fantastic|amazing|awesome|great)(?: news)?"
+    r"|Absolutely|Of course|Certainly|Hello there|Hi there)[!.,]\s+(?=\S)")
+# Reflexive offers tacked on after an answer ("Does that make sense? Would you
+# like me to elaborate?"). Removed from the end of a finished reply only.
+_TRAILING_OFFER = re.compile(
+    r"(?:\s*(?:Does that (?:make sense|help)\??|Would you like (?:me )?to (?:elaborate|go deeper|explore|dive|hear more|know more)[^?]*\?"
+    r"|Do you want me to (?:elaborate|go deeper|explain more)[^?]*\?|Let me know if you(?:'d like| want| need| have any)[^.!?]*[.!]))+\s*$")
+
+
+def strip_trailing_offer(text: str) -> str:
+    out = _TRAILING_OFFER.sub("", text)
+    return out if len(out.strip()) >= 20 else text
+
+
 def humanize(text: str, name: str | None = None) -> str:
     text = text.replace("▁", " ")  # SentencePiece whitespace leaking from the tokenizer
     text = re.sub(r"(?<=[^\s]) {2,}(?=[^\s])", " ", text)
@@ -88,6 +110,9 @@ def humanize(text: str, name: str | None = None) -> str:
         text = rx.sub(repl, text)
     if name:
         text = _fix_name(text, name)
+    else:
+        text = _INVENTED_VOCATIVE.sub("", text)
+    text = _STOCK_OPENER.sub("", text)
     text = _QUOTED_OPENING.sub(lambda m: m.group(1), text)
     return _SENTENCE_START.sub(lambda m: m.group(1) + "You", text)
 

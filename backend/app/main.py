@@ -8,13 +8,15 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+from typing import Literal
 
 from .config import settings
 from .llm.adapter import OllamaAdapter, build_adapter
 from .pipeline import CompanionPipeline
 from .storage.database import Database
+from .voice.tts import SpeechService, TTSError, build_tts
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("senra")
@@ -22,6 +24,7 @@ log = logging.getLogger("senra")
 db = Database(settings.db_path)
 llm = build_adapter()
 pipeline = CompanionPipeline(db, llm)
+speech = SpeechService(build_tts())
 
 
 @asynccontextmanager
@@ -33,9 +36,27 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="SENRA — Emotion-Aware Multimodal AI Companion", version="0.1.0-phase1", lifespan=lifespan)
+app = FastAPI(title="SENRA — Emotion-Aware Multimodal AI Companion", version="0.2.0-phase2", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins), allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
+
+
+class FaceCue(BaseModel):
+    """Smoothed facial-expression estimate computed locally in the browser."""
+    expression: Literal["happy", "surprised", "sad", "angry", "neutral"]
+    confidence: float = Field(ge=0, le=1)
+
+
+class SpeechCue(BaseModel):
+    """Prosody summary of the user's spoken turn (no audio is sent)."""
+    arousal: float = Field(ge=0, le=1)
+    confidence: float = Field(ge=0, le=1)
+    label: Literal["subdued", "steady", "animated"] = "steady"
+
+
+class Interruption(BaseModel):
+    turn_id: str = Field(max_length=64)
+    heard: str = Field(default="", max_length=8000)
 
 
 class ChatRequest(BaseModel):
@@ -43,6 +64,18 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     message: str = Field(default="", max_length=8000)
     regenerate: bool = False
+    # "text": chat, "voice_reply": typed input / spoken reply, "voice": full voice conversation
+    mode: Literal["text", "voice_reply", "voice"] = "text"
+    turn_id: str | None = Field(default=None, max_length=64)
+    face: FaceCue | None = None
+    speech: SpeechCue | None = None
+    interrupted: Interruption | None = None
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    voice: str | None = Field(default=None, max_length=80)
+    style: dict[str, float] | None = None
 
 
 class AnalyzeRequest(BaseModel):
@@ -66,7 +99,8 @@ def sse(event: str, data: dict) -> str:
 async def health():
     return {
         "status": "ok",
-        "phase": 1,
+        "phase": 2,
+        "tts": {"provider": speech.provider.name, "default_voice": speech.provider.default_voice},
         "llm": await llm.health(),
         "text_emotion": {"model": pipeline.text_emotion.model_name, "status": pipeline.text_emotion.status},
     }
@@ -80,7 +114,12 @@ async def chat(req: ChatRequest, request: Request):
 
     async def stream():
         try:
-            async for ev in pipeline.run_turn(req.user_id, req.conversation_id, req.message, req.regenerate):
+            async for ev in pipeline.run_turn(
+                    req.user_id, req.conversation_id, req.message, req.regenerate,
+                    face=req.face.model_dump() if req.face else None,
+                    speech=req.speech.model_dump() if req.speech else None,
+                    mode=req.mode, turn_id=req.turn_id,
+                    interrupted=req.interrupted.model_dump() if req.interrupted else None):
                 if await request.is_disconnected():
                     break
                 yield sse(ev["event"], ev["data"])
@@ -90,6 +129,24 @@ async def chat(req: ChatRequest, request: Request):
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ------------------------------------------------------------------ voice
+@app.get("/api/tts/voices")
+async def tts_voices():
+    p = speech.provider
+    return {"provider": p.name, "default": p.default_voice,
+            "voices": [{"id": v.id, "label": v.label, "accent": v.accent} for v in p.voices()]}
+
+
+@app.post("/api/tts")
+async def tts(req: TTSRequest):
+    try:
+        audio = await speech.speak(req.text, req.voice, req.style)
+    except TTSError as exc:
+        log.warning("tts failed: %s", exc)
+        raise HTTPException(503, str(exc))
+    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/analyze")

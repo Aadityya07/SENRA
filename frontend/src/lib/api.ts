@@ -32,6 +32,12 @@ export type Decision = {
   wellbeing_nudge: boolean
 }
 
+export type FaceCue = { expression: 'happy' | 'surprised' | 'sad' | 'angry' | 'neutral'; confidence: number }
+export type SpeechCue = { arousal: number; confidence: number; label: 'subdued' | 'steady' | 'animated' }
+/** chat: text in/out · voice_reply: typed in, spoken out · voice: spoken in and out */
+export type TurnMode = 'text' | 'voice_reply' | 'voice'
+export type TtsVoice = { id: string; label: string; accent: string }
+
 export type Helpline = { name: string; contact: string; href: string }
 
 export type Safety = {
@@ -58,6 +64,8 @@ export type Analysis = {
       source: string
       latency_ms: number
     }
+    face?: FaceCue | null
+    speech?: SpeechCue | null
   }
   fusion: Fusion
   context: {
@@ -84,6 +92,7 @@ export type Structured = {
   tone: string
   emotion: string
   voice_style: string
+  voice: { rate: number; pitch: number; pause_ms: number; energy: number }
   facial_expression: string
   gesture: string
   background: string
@@ -123,6 +132,7 @@ export type Health = {
   phase: number
   llm: { provider: string; model: string; reachable: boolean; model_available?: boolean }
   text_emotion: { model: string; status: string }
+  tts?: { provider: string; default_voice: string }
 }
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? ''
@@ -148,6 +158,17 @@ export const api = {
     json(`/api/users/${uid}/memory`, { method: 'PUT', body: JSON.stringify({ memory_enabled: enabled }) }),
   clearMemory: (uid: string, id?: number) =>
     json(`/api/users/${uid}/memory${id != null ? `?memory_id=${id}` : ''}`, { method: 'DELETE' }),
+  voices: () => json<{ provider: string; default: string; voices: TtsVoice[] }>('/api/tts/voices'),
+}
+
+/** Synthesize one sentence with the backend's neural voice. Returns MP3 bytes. */
+export async function synthesize(text: string, voice: string | undefined, style: Record<string, number> | undefined, signal?: AbortSignal): Promise<ArrayBuffer> {
+  const res = await fetch(BASE + '/api/tts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, voice, style }), signal,
+  })
+  if (!res.ok) throw new Error(`tts ${res.status}`)
+  return res.arrayBuffer()
 }
 
 export type StreamHandlers = {
@@ -159,7 +180,11 @@ export type StreamHandlers = {
 }
 
 export async function streamChat(
-  body: { user_id: string; conversation_id?: string | null; message: string; regenerate?: boolean },
+  body: {
+    user_id: string; conversation_id?: string | null; message: string; regenerate?: boolean
+    mode?: TurnMode; turn_id?: string; face?: FaceCue; speech?: SpeechCue | null
+    interrupted?: { turn_id: string; heard: string } | null
+  },
   h: StreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {

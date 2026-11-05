@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from ..perception.text_emotion import EKMAN
 
 # Relative trust in each modality (tunable / learnable in Phase 2).
-MODALITY_RELIABILITY = {"text": 1.0, "speech": 0.85, "face": 0.75}
+MODALITY_RELIABILITY = {"text": 1.0, "speech": 0.85, "face": 0.25}
 HISTORY_WEIGHT = 0.25
 
 
@@ -133,7 +133,7 @@ class EmotionFusionEngine:
 
         dominant = max(dist, key=dist.get)
         # The most confident modality names the fine-grained state.
-        lead = max(readings, key=lambda r: weights[r.modality])
+        lead = max((r for r in readings if r.modality != "face"), key=lambda r: weights[r.modality], default=readings[0])
         emotion = lead.label
         if emotion == "neutral" and dominant != "neutral" and dist[dominant] > 0.45:
             emotion = {"joy": "content", "sadness": "low", "anger": "frustrated",

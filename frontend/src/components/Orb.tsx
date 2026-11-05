@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 
-export type OrbMode = 'idle' | 'thinking' | 'speaking'
+export type OrbMode = 'idle' | 'listening' | 'thinking' | 'speaking'
 
 /** Colour sets for each environment state chosen by the Decision Engine. */
 export const ORB_COLORS: Record<string, string[]> = {
@@ -19,6 +19,8 @@ type Props = {
   className?: string
   /** Lower ring count for small renders. */
   detail?: 'high' | 'low'
+  /** Live audio loudness 0..1 (SENRA's voice or the user's mic) — makes the orb talk. */
+  level?: () => number
 }
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -26,13 +28,15 @@ function hexToRgb(hex: string): [number, number, number] {
   return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
 }
 
-export default function Orb({ mode = 'idle', palette = 'neutral_black', className, detail = 'high' }: Props) {
+export default function Orb({ mode = 'idle', palette = 'neutral_black', className, detail = 'high', level }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const modeRef = useRef(mode)
   const colorsRef = useRef<[number, number, number][]>((ORB_COLORS[palette] ?? ORB_COLORS.neutral_black).map(hexToRgb))
   const targetColorsRef = useRef(colorsRef.current)
 
+  const levelRef = useRef(level)
   modeRef.current = mode
+  levelRef.current = level
   useEffect(() => {
     targetColorsRef.current = (ORB_COLORS[palette] ?? ORB_COLORS.neutral_black).map(hexToRgb)
   }, [palette])
@@ -45,6 +49,7 @@ export default function Orb({ mode = 'idle', palette = 'neutral_black', classNam
     let t = Math.random() * 100
     let last = performance.now()
     let energy = 0.3
+    let voice = 0
     let dpr = 1
     let visible = true
 
@@ -69,7 +74,10 @@ export default function Orb({ mode = 'idle', palette = 'neutral_black', classNam
       const dt = Math.min(0.05, (now - last) / 1000)
       last = now
       const m = modeRef.current
-      const target = m === 'thinking' ? 0.9 : m === 'speaking' ? 0.65 : 0.28
+      // Follow the voice quickly when it gets louder, release a little slower.
+      const lv = Math.min(1, Math.max(0, levelRef.current?.() ?? 0))
+      voice += (lv - voice) * Math.min(1, dt * (lv > voice ? 18 : 8))
+      const target = (m === 'thinking' ? 0.9 : m === 'speaking' ? 0.5 : m === 'listening' ? 0.4 : 0.28) + voice * 0.7
       energy += (target - energy) * Math.min(1, dt * 1.6)
       t += dt * (reduced ? 0.08 : 0.3 + energy * 0.9)
 
@@ -85,7 +93,7 @@ export default function Orb({ mode = 'idle', palette = 'neutral_black', classNam
       const H = canvas.height
       const cx = W / 2
       const cy = H / 2
-      const R = Math.min(W, H) * 0.34
+      const R = Math.min(W, H) * 0.34 * (1 + voice * 0.06)
       ctx.clearRect(0, 0, W, H)
 
       // Soft halo
@@ -112,7 +120,7 @@ export default function Orb({ mode = 'idle', palette = 'neutral_black', classNam
       const tilt = 0.42 + Math.sin(t * 0.27) * 0.12
       const cY = Math.cos(rotY), sY = Math.sin(rotY)
       const cT = Math.cos(tilt), sT = Math.sin(tilt)
-      const amp = 0.07 + energy * 0.11
+      const amp = 0.07 + energy * 0.11 + voice * 0.1
 
       for (let i = 0; i < rings; i++) {
         const theta = ((i + 0.5) / rings) * Math.PI

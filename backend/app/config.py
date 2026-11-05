@@ -46,6 +46,15 @@ class Settings:
     # Set to "0" to skip the transformer and use only the affective lexicon.
     enable_transformer: bool = os.getenv("SENRA_ENABLE_TRANSFORMER", "1") == "1"
 
+    # --- Voice (Text-to-Speech) ----------------------------------------------
+    # "edge" (free Microsoft neural voices, default), "elevenlabs" or "openai".
+    tts_provider: str = os.getenv("SENRA_TTS_PROVIDER", "edge").lower()
+    elevenlabs_api_key: str = os.getenv("ELEVENLABS_API_KEY", "")
+    elevenlabs_voice: str = os.getenv("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
+    elevenlabs_model: str = os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
+    openai_tts_voice: str = os.getenv("SENRA_OPENAI_TTS_VOICE", "shimmer")
+
     # --- Context / Memory ---------------------------------------------------
     history_turns: int = _env_int("SENRA_HISTORY_TURNS", 10)
     db_path: Path = field(default_factory=lambda: DATA_DIR / "senra.db")
