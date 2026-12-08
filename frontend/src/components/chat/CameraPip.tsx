@@ -15,6 +15,22 @@ import { ChevronDown, ChevronUp, VideoOff } from 'lucide-react'
 import type { FaceCue } from '../../lib/api'
 
 export type LiveFaceCue = FaceCue & { at: number }
+export type CameraFeatures = {
+  smile: number
+  browTension: number
+  eyeOpenness: number
+  headPose: 'centered' | 'tilted' | 'turned'
+}
+export type CameraTelemetry = {
+  enabled: boolean
+  status: 'starting' | 'loading' | 'live' | 'denied' | 'unavailable'
+  faces: number | null
+  calibrating: boolean
+  dim: boolean
+  luma?: number
+  fps?: number
+  features?: CameraFeatures | null
+}
 type Expression = FaceCue['expression']
 
 const LABEL: Record<Expression, string> = { happy: 'Happy', surprised: 'Surprised', sad: 'Sad', angry: 'Tense', neutral: 'Neutral' }
@@ -42,14 +58,21 @@ function expressionScores(b: Record<string, number>, base: Record<string, number
   }
 }
 
-export default function CameraPip({ enabled, onCue, onClose }: { enabled: boolean; onCue: (cue: LiveFaceCue | null) => void; onClose: () => void }) {
+export default function CameraPip({ enabled, onCue, onStatus, onClose }: { enabled: boolean; onCue: (cue: LiveFaceCue | null) => void; onStatus?: (state: CameraTelemetry) => void; onClose: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const [status, setStatus] = useState<Status>('starting')
   const [faces, setFaces] = useState<number | null>(null)
   const [cue, setCue] = useState<LiveFaceCue | null>(null)
   const [calibrating, setCalibrating] = useState(true)
   const [dim, setDim] = useState(false)
+  const [luma, setLuma] = useState<number | undefined>(undefined)
+  const [fps, setFps] = useState<number | undefined>(undefined)
+  const [features, setFeatures] = useState<CameraFeatures | null>(null)
   const [collapsed, setCollapsed] = useState(false)
+
+  useEffect(() => {
+    onStatus?.({ enabled, status, faces, calibrating, dim, luma, fps, features })
+  }, [enabled, status, faces, calibrating, dim, luma, fps, features, onStatus])
 
   useEffect(() => {
     if (!enabled) return
@@ -81,7 +104,7 @@ export default function CameraPip({ enabled, onCue, onClose }: { enabled: boolea
         const vision = await FilesetResolver.forVisionTasks('/wasm')
         const opts = (delegate: 'GPU' | 'CPU') => ({
           baseOptions: { modelAssetPath: '/models/face_landmarker.task', delegate },
-          runningMode: 'VIDEO' as const, numFaces: 2, outputFaceBlendshapes: true,
+          runningMode: 'VIDEO' as const, numFaces: 2, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
         })
         landmarker = await FaceLandmarker.createFromOptions(vision, opts('GPU')).catch(() => FaceLandmarker.createFromOptions(vision, opts('CPU')))
         if (!alive) { landmarker.close(); return }
@@ -97,25 +120,49 @@ export default function CameraPip({ enabled, onCue, onClose }: { enabled: boolea
           const px = pctx.getImageData(0, 0, 32, 24).data
           let lum = 0
           for (let i = 0; i < px.length; i += 4) lum += 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]
-          lowLight = lum / (px.length / 4) < 45
+          const avgLuma = Math.round(lum / (px.length / 4))
+          lowLight = avgLuma < 45
+          setLuma(avgLuma)
           setDim(lowLight)
         }
         checkLight()
         lightTimer = window.setInterval(checkLight, 2000)
 
+        let lastTickAt = performance.now()
+        let lastFeatureReport = 0
         timer = window.setInterval(() => {
           if (!alive || !landmarker || video.readyState < 2) return
+          const now = performance.now()
+          const dtMs = now - lastTickAt
+          lastTickAt = now
           let result
-          try { result = landmarker.detectForVideo(video, performance.now()) } catch { return }
+          try { result = landmarker.detectForVideo(video, now) } catch { return }
           const count = result.faceLandmarks.length
           setFaces(count)
           if (count !== 1) {
             // No face, or several: don't guess whose expression it is.
             pendingFrames = 0
+            setFeatures(null)
             publish(null)
             return
           }
           const b = Object.fromEntries((result.faceBlendshapes[0]?.categories ?? []).map((c) => [c.categoryName, c.score]))
+          if (now - lastFeatureReport > 450) {
+            lastFeatureReport = now
+            const smile = +Math.min(1, ((b.mouthSmileLeft ?? 0) + (b.mouthSmileRight ?? 0)) / 2).toFixed(2)
+            const browTension = +Math.min(1, ((b.browDownLeft ?? 0) + (b.browDownRight ?? 0)) / 2).toFixed(2)
+            const eyeOpenness = +Math.max(0, Math.min(1, 1 - ((b.eyeBlinkLeft ?? 0) + (b.eyeBlinkRight ?? 0)) / 2)).toFixed(2)
+            let headPose: CameraFeatures['headPose'] = 'centered'
+            const mat = result.facialTransformationMatrixes?.[0]?.data
+            if (mat && mat.length >= 11) {
+              const yaw = Math.abs(mat[2] ?? 0)
+              const roll = Math.abs(mat[1] ?? 0)
+              if (yaw > 0.34) headPose = 'turned'
+              else if (roll > 0.22) headPose = 'tilted'
+            }
+            setFps(dtMs > 0 ? Math.min(30, Math.round(1000 / dtMs)) : undefined)
+            setFeatures({ smile, browTension, eyeOpenness, headPose })
+          }
           if (calibrated < CALIBRATION_FRAMES) {
             for (const [k, v] of Object.entries(b)) base[k] = calibrated === 0 ? v : (base[k] * calibrated + v) / (calibrated + 1)
             calibrated++

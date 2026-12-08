@@ -27,6 +27,7 @@ from .config import settings
 from .context.emotional_memory import EmotionalMemory
 from .context.state_tracker import EmotionalStateTracker, TrackedPoint
 from .decision.decision_engine import CompanionDecisionEngine
+from .decision.dialogue_policy import adapt_dialogue
 from .fusion.fusion_engine import EmotionFusionEngine, FusedEmotion, ModalityReading
 from .llm.adapter import LLMAdapter, LLMError
 from .orchestration.prompt_orchestrator import PromptOrchestrator
@@ -82,24 +83,51 @@ class CompanionPipeline:
         timings["perception_ms"] = (time.perf_counter() - t) * 1000
 
         t = time.perf_counter()
+        brief_neutral_with_face = (
+            text_res.label == "neutral"
+            and len(text.split()) <= 4
+            and face is not None
+            and face.get("expression") in FACE_EVIDENCE
+            and (face.get("confidence") or 0) >= 0.5
+        )
+        text_conf = min(text_res.confidence, 0.20) if brief_neutral_with_face else text_res.confidence
         reading = ModalityReading("text", text_res.label, text_res.ekman, text_res.valence,
-                                  text_res.arousal, text_res.intensity, text_res.confidence)
+                                  text_res.arousal, text_res.intensity, text_conf)
         readings = [reading]
         if face and face["expression"] in FACE_EVIDENCE:
             target, valence, arousal = FACE_EVIDENCE[face["expression"]]
             ekman = {key: 0.0 for key in text_res.ekman}
-            ekman["neutral"] = 0.7
-            ekman[target] = 0.3
-            readings.append(ModalityReading("face", face["expression"], ekman, valence, arousal,
-                                            0.25, min(0.35, face["confidence"] * 0.35)))
+            # When the user's words are brief/neutral ("hey", "nothing much", "okay"),
+            # allow a clear facial expression to colour the emotional state like Maya.
+            # Explicit emotional words still dominate (distressed words always beat a smile).
+            face_mass = 0.85 if brief_neutral_with_face else 0.30
+            ekman["neutral"] = 1.0 - face_mass
+            ekman[target] = face_mass
+            face_val = valence * (2.8 if brief_neutral_with_face else 1.0)
+            face_conf = min(0.85 if brief_neutral_with_face else 0.35, face["confidence"] * (0.95 if brief_neutral_with_face else 0.35))
+            readings.append(ModalityReading("face", face["expression"], ekman, face_val, arousal,
+                                            0.55 if brief_neutral_with_face else 0.25, face_conf))
+        if speech and speech.get("emotion") and (speech.get("emotion_confidence") or 0) >= 0.55:
+            vocal_emotion = speech["emotion"]
+            vocal_confidence = min(0.45, speech["emotion_confidence"] * 0.5)
+            vocal_ekman = {key: 0.0 for key in text_res.ekman}
+            vocal_ekman["neutral"] = 0.65
+            if vocal_emotion != "neutral":
+                vocal_ekman[vocal_emotion] = 0.35
+            else:
+                vocal_ekman["neutral"] = 1.0
+            vocal_valence = {"joy": 0.25, "sadness": -0.25, "anger": -0.25, "neutral": 0.0}[vocal_emotion]
+            readings.append(ModalityReading("speech", vocal_emotion, vocal_ekman, vocal_valence,
+                                            speech["arousal"], 0.3, vocal_confidence))
         fused = self.fusion.fuse(readings, history=self._last_fused.get(cid))
         if speech and speech["confidence"] > 0:
             # Prosody (energy, pitch movement, pace) says how activated someone
             # sounds, not which emotion it is -- so it informs arousal only.
             w = 0.35 * speech["confidence"]
             fused.arousal = (1 - w) * fused.arousal + w * speech["arousal"]
-            fused.weights["speech"] = w
-            fused.modalities.append("speech")
+            fused.weights["speech"] = max(fused.weights.get("speech", 0), w)
+            if "speech" not in fused.modalities:
+                fused.modalities.append("speech")
         timings["fusion_ms"] = (time.perf_counter() - t) * 1000
 
         t = time.perf_counter()
@@ -196,10 +224,13 @@ class CompanionPipeline:
             stored = []
 
         spoken = mode in ("voice", "voice_reply")
+        dialogue = adapt_dialogue(message, history, decision, spoken)
         prompt = self.orchestrator.build(message, history, fused, trend, risk, decision,
                                          a["memory_summary"], environment_state=decision.background,
                                          spoken=spoken, interruption_note=interruption_note,
-                                         known_name=(a["profile"] or {}).get("name"))
+                                         known_name=(a["profile"] or {}).get("name"),
+                                         perception={"face": face, "speech": speech})
+        prompt.structured_context["dialogue"] = dialogue
 
         analysis = {
             "user_message_id": user_mid,
@@ -222,7 +253,7 @@ class CompanionPipeline:
         allow_emoji = has_emoji(message)
         max_tokens = {"brief": 260, "moderate": 650, "detailed": 1400}[decision.length]
         if spoken:
-            max_tokens = min(max_tokens, 500)  # nobody wants to listen to an essay
+            max_tokens = min(max_tokens, 1200 if decision.length == "detailed" else 650)
         if decision.intent == "task":
             temperature = 0.4
         elif risk.level in ("elevated", "crisis"):

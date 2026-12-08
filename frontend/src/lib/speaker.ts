@@ -21,7 +21,29 @@ const log = (...a: unknown[]) => console.debug('[senra:voice]', ...a)
 
 /** Sentence boundary: terminal punctuation (plus closing quotes) and whitespace, or a line break. */
 const BOUNDARY = /[.!?…]+["'”’)\]]*\s+|\n+/g
+/** Natural clause break for fast first-chunk synthesis. */
+const CLAUSE = /(?:[,;:]\s+|(?:\s+—\s+|\.\.\.\s+))/g
 const TRAILING_OFFER = /^(?:(?:does that (?:make sense|help)\??|would you like (?:me )?to (?:elaborate|go deeper|explore|dive|hear more|know more)[^?]*\?|do you want me to (?:elaborate|go deeper|explain more)[^?]*\?|let me know if you(?:'d like| want| need| have any)[^.!?]*[.!])\s*)+$/i
+
+function clipStyle(text: string, base: VoiceStyle): Record<string, number> {
+  const s: Record<string, number> = {
+    rate: base.rate ?? 1,
+    pitch: base.pitch ?? 0,
+    pause_ms: base.pause_ms ?? 200,
+    energy: base.energy ?? 0.6,
+  }
+  const t = text.trim()
+  if (/^(?:oh|wait|haha|hehe|seriously)\b/i.test(t) || t.endsWith('!')) {
+    s.rate = Math.min(1.18, s.rate + 0.03)
+    s.pitch = Math.min(0.2, s.pitch + 0.03)
+    s.energy = Math.min(1, s.energy + 0.05)
+  } else if (/\.\.\.|…/.test(t) || /^(?:hey|hmm+|um+|i'm sorry|it's okay)\b/i.test(t)) {
+    s.rate = Math.max(0.78, s.rate - 0.03)
+    s.pitch = Math.max(-0.2, s.pitch - 0.02)
+    s.energy = Math.max(0.25, s.energy - 0.04)
+  }
+  return s
+}
 
 export class Speaker {
   voice: string | undefined
@@ -158,17 +180,25 @@ export class Speaker {
 
   private cut(final: boolean) {
     for (;;) {
-      // The first sentence goes out as soon as it is complete (fast first audio);
-      // later ones are grouped a little so the voice keeps a natural flow.
-      const min = this.all.length === 0 ? 2 : 60
+      // Flush the first short sentence or natural clause right away so voice starts
+      // almost immediately; group later sentences for smooth prosodic flow.
+      const isFirst = this.all.length === 0
+      const min = isFirst ? 2 : 55
       BOUNDARY.lastIndex = 0
       let end = -1
       for (let m = BOUNDARY.exec(this.buffer); m; m = BOUNDARY.exec(this.buffer)) {
         if (m.index + m[0].length >= min) { end = m.index + m[0].length; break }
       }
-      if (end < 0 && this.buffer.length > 260) {
-        const comma = this.buffer.lastIndexOf(', ', 240)
-        end = comma > 80 ? comma + 2 : this.buffer.lastIndexOf(' ', 240) + 1
+      if (end < 0 && isFirst && this.buffer.length >= 22) {
+        CLAUSE.lastIndex = 0
+        for (let m = CLAUSE.exec(this.buffer); m; m = CLAUSE.exec(this.buffer)) {
+          if (m.index + m[0].length >= 16) { end = m.index + m[0].length; break }
+        }
+      }
+      const limit = isFirst ? 105 : 230
+      if (end < 0 && this.buffer.length > limit) {
+        const comma = this.buffer.lastIndexOf(', ', limit)
+        end = comma > (isFirst ? 20 : 55) ? comma + 2 : this.buffer.lastIndexOf(' ', limit) + 1
       }
       if (end <= 0) break
       this.enqueue(this.buffer.slice(0, end))
@@ -189,7 +219,8 @@ export class Speaker {
     this.all.push(text)
     const gen = this.generation
     const signal = this.aborter.signal
-    const audio = synthesize(text, this.voice, this.style as unknown as Record<string, number>, signal)
+    const styleForClip = clipStyle(text, this.style)
+    const audio = synthesize(text, this.voice, styleForClip, signal)
       .then((bytes) => (gen === this.generation && this.ctx ? this.ctx.decodeAudioData(bytes) : null))
       .catch((e) => { if (gen === this.generation) log('neural voice unavailable, using browser voice', e); return null })
     this.queue.push({ text, audio })
@@ -213,7 +244,9 @@ export class Speaker {
       if (gen !== this.generation) return
       this.played.push(clip.text)
       this.current = null
-      const gap = Math.max(0, Math.min(250, (this.style.pause_ms ?? 250) - 200))
+      const baseGap = Math.max(40, Math.min(460, Math.round((this.style.pause_ms ?? 200) * 0.75)))
+      const beatBonus = /(\.\.\.|…|—)$/.test(clip.text.trim()) ? 140 : 0
+      const gap = baseGap + beatBonus
       window.setTimeout(() => { if (gen === this.generation) this.pump() }, gap)
     }
     if (buffer && this.ctx && this.gain) {

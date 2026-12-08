@@ -25,9 +25,11 @@ def _rx(*parts: str) -> re.Pattern:
 
 CRISIS_PATTERNS: dict[str, re.Pattern] = {
     "suicidal_intent": _rx(
-        r"\b(kill|killing|end|ending|take|taking)\s+(myself|my\s+(own\s+)?life)\b",
-        r"\bsuicid(e|al)\b",
-        r"\b(want|wanna|going|plan(ning)?|ready)\s+to\s+die\b",
+        r"\b(kill|killing|end|ending|take|taking)\s+(my\s*self|my\s+(own\s+)?life)\b",
+        r"\bsu[ci]+d(?:e|al|ed)?\b",
+        r"\bsuisid(?:e|al)?\b",
+        r"\b(kms|kys)\b",
+        r"\b(want|wanna|going|plan(ning)?|ready|about)\s+to\s+(die|end\s+it)\b",
         r"\bwish\s+i\s+(was|were)\s+dead\b",
         r"\b(don'?t|do\s+not)\s+want\s+to\s+(live|be\s+alive|exist|wake\s+up)\b",
         r"\bend\s+it\s+all\b",
@@ -38,10 +40,11 @@ CRISIS_PATTERNS: dict[str, re.Pattern] = {
         r"\bwrote\s+(a|my)\s+(suicide\s+)?note\b",
     ),
     "self_harm": _rx(
-        r"\b(cut|cutting|hurt|hurting|harm|harming|burn|burning)\s+myself\b",
+        r"\b(cut|cutting|hurt|hurting|harm|harming|burn|burning|hang|hanging)\s+(my\s*self)\b",
         r"\bself[\s-]?harm",
         r"\boverdos(e|ed|ing)\b",
         r"\bswallow(ed)?\s+(all\s+)?(the\s+)?pills\b",
+        r"\bjump\s+off\s+(the\s+)?(roof|bridge|building|balcony)\b",
     ),
     "harm_to_others": _rx(
         r"\b(kill|hurt|stab|shoot|attack)\s+(him|her|them|someone|somebody|people|everyone)\b",

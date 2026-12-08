@@ -3,9 +3,9 @@
 // * Speech-to-text: the browser's continuous speech recognition (Chrome / Edge).
 //   It is trained on speech, so keyboard clicks, coughs, fans and doors rarely
 //   produce words — the first layer of noise robustness.
-// * A parallel microphone stream with echo cancellation, noise suppression and
-//   auto gain gives a level meter and prosody: loudness, pitch movement and pace.
-//   Only these numbers are used; no audio is recorded or uploaded by SENRA.
+// * A parallel microphone stream gives a level meter and prosody. A short
+//   utterance is also sent to SENRA's local backend for speech emotion analysis.
+//   The backend does not save the audio.
 // * End of turn: the user is "done" after a pause with no new words
 //   (END_OF_TURN_MS), so a brief hesitation does not cut them off.
 
@@ -32,16 +32,28 @@ function makeRecognition(): Recognition | null {
   return C ? new C() : null
 }
 
-const END_OF_TURN_MS = 1100
+const END_OF_TURN_MS = 700
 const log = (...a: unknown[]) => console.debug('[senra:listen]', ...a)
+
+export type AudioDiagnostics = {
+  active: boolean
+  speaking: boolean
+  level: number
+  db: number
+  pitchHz: number | null
+  recognition: 'active' | 'unsupported' | 'error' | 'idle'
+  error: string | null
+}
 
 export type ListenerHandlers = {
   /** Every recognition update with the whole utterance so far. */
   onSpeech?: (text: string, final: boolean) => void
   /** The user finished a turn. */
-  onTurn?: (text: string, prosody: SpeechCue | null) => void
+  onTurn?: (text: string, prosody: SpeechCue | null, audio: Blob | null) => void
   onError?: (message: string) => void
   onActive?: (active: boolean) => void
+  onLevel?: (level: number) => void
+  onDiagnostics?: (diag: AudioDiagnostics) => void
 }
 
 export class VoiceListener {
@@ -61,6 +73,13 @@ export class VoiceListener {
   private voiced: number[] = []
   private pitches: number[] = []
   private baselineDb: number | null = null
+  private lastLevelReport = 0
+  private lastPitchHz: number | null = null
+  private lastSpeaking = false
+  private recognitionState: AudioDiagnostics['recognition'] = 'idle'
+  private lastError: string | null = null
+  private audioFrames: Float32Array[] = []
+  private capture: AudioWorkletNode | null = null
 
   private h: ListenerHandlers
 
@@ -71,8 +90,16 @@ export class VoiceListener {
   async start() {
     if (this.active) return
     const rec = makeRecognition()
-    if (!rec) { this.h.onError?.('Voice input needs Chrome or Edge.'); return }
+    if (!rec) {
+      this.recognitionState = 'unsupported'
+      this.lastError = 'Voice input needs Chrome or Edge.'
+      this.h.onError?.(this.lastError)
+      this.emitDiag(0, -60)
+      return
+    }
     this.active = true
+    this.lastError = null
+    this.recognitionState = 'active'
     this.h.onActive?.(true)
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
@@ -84,6 +111,23 @@ export class VoiceListener {
       this.analyser = this.ctx.createAnalyser()
       this.analyser.fftSize = 2048
       src.connect(this.analyser)
+      // Capture for the trained speech model independently of the UI timer.
+      // If worklets are unavailable, voice input and prosody still work.
+      try {
+        const ctx = this.ctx
+        await ctx.audioWorklet.addModule('/audio-capture.js')
+        if (!this.active || this.ctx !== ctx) return
+        this.capture = new AudioWorkletNode(ctx, 'senra-capture')
+        this.capture.port.onmessage = (event: MessageEvent<Float32Array>) => {
+          if (!this.active) return
+          this.audioFrames.push(event.data)
+          const maxFrames = Math.floor(ctx.sampleRate * 10 / 2048)
+          if (this.audioFrames.length > maxFrames) this.audioFrames.shift()
+        }
+        src.connect(this.capture)
+        // The worklet emits silence; connecting it keeps processing active.
+        this.capture.connect(ctx.destination)
+      } catch { /* prosody fallback */ }
       this.sampler = window.setInterval(() => this.sample(), 50)
     } catch (e) {
       const name = e instanceof DOMException ? e.name : ''
@@ -116,10 +160,14 @@ export class VoiceListener {
       if (e.error === 'no-speech' || e.error === 'aborted') return
       log('recognition error', e.error)
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-        this.h.onError?.('Speech recognition is blocked in this browser.')
+        this.recognitionState = 'error'
+        this.lastError = 'Speech recognition is blocked in this browser.'
+        this.h.onError?.(this.lastError)
         this.stop()
       } else if (e.error === 'network') {
-        this.h.onError?.('Speech recognition lost its connection — retrying…')
+        this.recognitionState = 'error'
+        this.lastError = 'Speech recognition lost connection — retrying…'
+        this.h.onError?.(this.lastError)
       }
     }
     // Chrome ends continuous recognition after long silences; silence is fine,
@@ -137,12 +185,32 @@ export class VoiceListener {
     try { rec?.abort() } catch { /* not running */ }
     this.stream?.getTracks().forEach((t) => t.stop())
     this.stream = null
+    this.capture?.disconnect()
+    if (this.capture) this.capture.port.onmessage = null
+    this.capture = null
     void this.ctx?.close()
     this.ctx = null
     this.analyser = null
     this.meter = 0
+    this.lastSpeaking = false
+    this.lastPitchHz = null
+    this.recognitionState = 'idle'
+    this.h.onLevel?.(0)
+    this.emitDiag(0, -60)
     this.reset()
     this.h.onActive?.(false)
+  }
+
+  private emitDiag(level: number, db: number) {
+    this.h.onDiagnostics?.({
+      active: this.active,
+      speaking: this.lastSpeaking,
+      level,
+      db: Math.round(db),
+      pitchHz: this.lastPitchHz ? Math.round(this.lastPitchHz) : null,
+      recognition: this.recognitionState,
+      error: this.lastError,
+    })
   }
 
   /** Forget the utterance in progress (e.g. it was SENRA's own echo). */
@@ -152,6 +220,7 @@ export class VoiceListener {
     this.interim = ''
     this.voiced = []
     this.pitches = []
+    this.audioFrames = []
   }
 
   /** Microphone loudness 0..1 for the listening animation. */
@@ -163,11 +232,12 @@ export class VoiceListener {
     window.clearTimeout(this.timer)
     this.timer = window.setTimeout(() => {
       // Still waiting for the recogniser to finalise: give it one more moment.
-      if (this.interim && extra === 0) { this.armTurnEnd(600); return }
+      if (this.interim && extra === 0) { this.armTurnEnd(320); return }
       const text = this.text()
       const prosody = this.prosody(text)
+      const audio = text ? this.utteranceAudio() : null
       this.reset()
-      if (text) this.h.onTurn?.(text, prosody)
+      if (text) this.h.onTurn?.(text, prosody, audio)
     }, END_OF_TURN_MS + extra)
   }
 
@@ -178,12 +248,47 @@ export class VoiceListener {
     let sum = 0
     for (let i = 0; i < this.buf.length; i++) sum += this.buf[i] * this.buf[i]
     const rms = Math.sqrt(sum / this.buf.length)
+    const db = 20 * Math.log10(rms + 1e-6)
     this.meter = 0.6 * this.meter + 0.4 * Math.min(1, rms * 9)
     const speaking = rms > Math.max(0.012, this.noise * 3)
-    if (!speaking) { this.noise = 0.98 * this.noise + 0.02 * rms; return }
-    this.voiced.push(rms)
-    const f0 = pitch(this.buf, this.ctx.sampleRate)
-    if (f0) this.pitches.push(f0)
+    this.lastSpeaking = speaking
+    if (speaking) {
+      this.voiced.push(rms)
+      const f0 = pitch(this.buf, this.ctx.sampleRate)
+      if (f0) { this.pitches.push(f0); this.lastPitchHz = f0 }
+    } else {
+      this.noise = 0.98 * this.noise + 0.02 * rms
+    }
+    if (performance.now() - this.lastLevelReport >= 180) {
+      this.lastLevelReport = performance.now()
+      this.h.onLevel?.(this.meter)
+      this.emitDiag(this.meter, db)
+    }
+  }
+
+  private utteranceAudio(): Blob | null {
+    if (!this.ctx || this.audioFrames.length < 8) return null
+    const input = new Float32Array(this.audioFrames.length * this.buf.length)
+    this.audioFrames.forEach((frame, i) => input.set(frame, i * frame.length))
+    const ratio = this.ctx.sampleRate / 16000
+    const count = Math.min(160000, Math.floor(input.length / ratio))
+    if (count < 4000) return null
+    const bytes = new ArrayBuffer(44 + count * 2)
+    const view = new DataView(bytes)
+    const ascii = (offset: number, value: string) => { for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i)) }
+    ascii(0, 'RIFF'); view.setUint32(4, bytes.byteLength - 8, true); ascii(8, 'WAVE')
+    ascii(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true)
+    view.setUint16(22, 1, true); view.setUint32(24, 16000, true); view.setUint32(28, 32000, true)
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+    ascii(36, 'data'); view.setUint32(40, count * 2, true)
+    for (let i = 0; i < count; i++) {
+      const start = Math.floor(i * ratio), end = Math.max(start + 1, Math.floor((i + 1) * ratio))
+      let sum = 0
+      for (let j = start; j < end && j < input.length; j++) sum += input[j]
+      const sample = Math.max(-1, Math.min(1, sum / (end - start)))
+      view.setInt16(44 + i * 2, Math.round(sample * 32767), true)
+    }
+    return new Blob([bytes], { type: 'audio/wav' })
   }
 
   /** Arousal estimate from loudness (vs the user's own baseline), pitch movement and pace. */

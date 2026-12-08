@@ -6,7 +6,7 @@ import Ambient from '../components/Ambient'
 import Logo from '../components/Logo'
 import Markdown from '../components/chat/Markdown'
 import Composer from '../components/chat/Composer'
-import CameraPip, { type LiveFaceCue } from '../components/chat/CameraPip'
+import CameraPip, { type CameraTelemetry, type LiveFaceCue } from '../components/chat/CameraPip'
 import { CameraToggle, ModeSwitch, type Mode } from '../components/chat/ModeControls'
 import VoiceStage, { TalkControls, VoicePicker, type VoicePhase } from '../components/chat/VoiceStage'
 import Sidebar from '../components/chat/Sidebar'
@@ -19,7 +19,7 @@ import {
   type SpeechCue, type TtsVoice, type TurnMode,
 } from '../lib/api'
 import { speaker, type VoiceStyle } from '../lib/speaker'
-import { VoiceListener, speechRecognitionSupported } from '../lib/listener'
+import { VoiceListener, speechRecognitionSupported, type AudioDiagnostics } from '../lib/listener'
 import { classify, isFiller } from '../lib/turnTaking'
 
 type UIMessage = {
@@ -106,11 +106,24 @@ export default function Chat() {
   const [speechTone, setSpeechTone] = useState<string | null>(null)
   const [voiceNote, setVoiceNote] = useState<string | null>(null)
   const [dictating, setDictating] = useState(false)
+  const [liveFace, setLiveFace] = useState<LiveFaceCue | null>(null)
+  const [cameraTelemetry, setCameraTelemetry] = useState<CameraTelemetry | null>(null)
+  const [liveMicLevel, setLiveMicLevel] = useState(0)
+  const [audioDiag, setAudioDiag] = useState<AudioDiagnostics | null>(null)
+  const [liveSpeechCue, setLiveSpeechCue] = useState<SpeechCue | null>(null)
 
   const modeRef = useRef(mode)
   useEffect(() => { modeRef.current = mode }, [mode])
   const faceRef = useRef<LiveFaceCue | null>(null)
-  const onFaceCue = useCallback((cue: LiveFaceCue | null) => { faceRef.current = cue }, [])
+  const faceReportAt = useRef(0)
+  const onFaceCue = useCallback((cue: LiveFaceCue | null) => {
+    faceRef.current = cue
+    if (!cue || Date.now() - faceReportAt.current > 250) {
+      faceReportAt.current = Date.now()
+      setLiveFace(cue)
+    }
+  }, [])
+  const onCameraStatus = useCallback((value: CameraTelemetry) => setCameraTelemetry(value), [])
   const streamingRef = useRef(false)
   const turnIdRef = useRef<string | null>(null)
   const pendingInterruptRef = useRef<{ turn_id: string; heard: string } | null>(null)
@@ -376,6 +389,8 @@ export default function Chat() {
     const busy = () => streamingRef.current || speaker.active
     const listener = new VoiceListener({
       onActive: setMicOn,
+      onLevel: setLiveMicLevel,
+      onDiagnostics: setAudioDiag,
       onError: (msg) => setVoiceNote(msg),
       onSpeech: (text) => {
         if (!busy()) { setHearing(true); setCaption(text); return }
@@ -388,7 +403,7 @@ export default function Chat() {
         window.clearTimeout(duckTimerRef.current)
         duckTimerRef.current = window.setTimeout(() => speaker.duck(false), 1500)
       },
-      onTurn: (text, prosody) => {
+      onTurn: (text, prosody, audio) => {
         setHearing(false)
         if (busy()) {
           const verdict = classify(text, speaker.replyText())
@@ -399,8 +414,27 @@ export default function Chat() {
           return
         }
         setCaption(text)
-        if (prosody) setSpeechTone(prosody.label)
-        void runRef.current(text, { speech: prosody })
+        if (prosody) {
+          setSpeechTone(prosody.label)
+          setLiveSpeechCue(prosody)
+        }
+        // Bound the optional classifier wait tightly so Talk stays snappy.
+        // With wav2vec2 pre-warmed, this completes in ~120-250ms.
+        void (async () => {
+          let speech = prosody
+          if (audio && prosody) {
+            const abort = new AbortController()
+            const timer = window.setTimeout(() => abort.abort(), 380)
+            try {
+              const result = await api.speechEmotion(audio, abort.signal)
+              speech = { ...prosody, emotion: result.emotion, emotion_confidence: result.confidence, scores: result.scores }
+              setLiveSpeechCue(speech)
+            } catch { /* prosody remains available */ }
+            finally { window.clearTimeout(timer) }
+          }
+          if (listenerRef.current !== listener || !listener.running) return
+          await runRef.current(text, { speech })
+        })()
       },
     })
     listenerRef.current = listener
@@ -457,6 +491,8 @@ export default function Chat() {
     const before = input ? input.trimEnd() + ' ' : ''
     const d = new VoiceListener({
       onActive: setDictating,
+      onLevel: setLiveMicLevel,
+      onDiagnostics: setAudioDiag,
       onError: (msg) => setVoiceNote(msg),
       onSpeech: (text) => setInput(before + text),
       onTurn: (text) => { setInput(before + text); d.stop() },
@@ -582,7 +618,7 @@ export default function Chat() {
 
         {/* live camera (all modes) */}
         <div className="pointer-events-none absolute right-3 top-[64px] z-20 sm:right-5">
-          <CameraPip enabled={cameraOn} onCue={onFaceCue} onClose={() => toggleCamera(false)} />
+          <CameraPip enabled={cameraOn} onCue={onFaceCue} onStatus={onCameraStatus} onClose={() => toggleCamera(false)} />
         </div>
 
         {llmProblem && (
@@ -602,6 +638,8 @@ export default function Chat() {
               level={stageLevel}
               empty={empty}
               caption={caption}
+              assistantCaption={lastAssistant?.content}
+              emotionLabel={analysis?.fusion.emotion ?? (liveFace ? (liveFace.expression === 'angry' ? 'tense' : liveFace.expression) : null)}
               speechTone={speechTone}
               note={voiceNote}
               safety={lastAssistant?.safety && !lastAssistant.streaming ? lastAssistant.safety : undefined}
@@ -712,7 +750,7 @@ export default function Chat() {
             )}
             <p className="mt-2 text-center text-[11px] leading-snug text-white/35">
               SENRA is an AI companion, not a therapist. In crisis? Call <a href="tel:14416" className="underline hover:text-white/70">Tele-MANAS 14416</a> or <a href="tel:112" className="underline hover:text-white/70">112</a>.
-              {mode === 'talk' && <span className="block text-white/25">Speech is transcribed by your browser’s speech service; SENRA never records audio.</span>}
+              {mode === 'talk' && <span className="block text-white/25">Your browser transcribes speech. Short audio clips are analyzed on this device and are not saved.</span>}
             </p>
           </div>
         </div>
@@ -723,7 +761,10 @@ export default function Chat() {
         <>
           <div className="fixed inset-0 z-40 bg-black/60 lg:hidden" onClick={toggleInsights} />
           <div className="fixed inset-y-0 right-0 z-50 w-full max-w-[400px] border-l border-white/[0.06] lg:static lg:z-auto lg:w-[380px]">
-            <InsightsPanel analysis={analysis} done={done} onClose={toggleInsights} />
+            <InsightsPanel analysis={analysis} done={done} onClose={toggleInsights}
+              cameraOn={cameraOn} camera={cameraTelemetry} face={liveFace}
+              micOn={micOn || dictating} micLevel={liveMicLevel} audioDiag={audioDiag}
+              liveSpeech={liveSpeechCue} speechTone={speechTone} caption={caption} health={health} />
           </div>
         </>
       )}

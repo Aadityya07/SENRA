@@ -25,6 +25,7 @@ _EMOJI_RX = re.compile(
     "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F000-\U0001F2FF\U0001F900-\U0001F9FF️‍]+"
 )
 _BRACKET_NOTE_RX = re.compile(r"^\s*[*_]*\[(?:[^\]]{0,200})\][*_]*\s*$", re.M)
+_STAGE_DIR_RX = re.compile(r"(?<!\*)\*(?!\*)(?:smiles?|giggles?|laughs?|sighs?|nods?|hugs?[^*\n]{0,40}|reaches out[^*\n]{0,50}|leans in[^*\n]{0,40}|tilts? head[^*\n]{0,30})\*(?!\*)", re.I)
 
 
 def has_emoji(text: str) -> bool:
@@ -40,6 +41,7 @@ def clean_text(text: str, allow_emoji: bool = True) -> str:
     text = _PREFIX_RX.sub("", text)
     text = re.sub(r"<end_of_turn>|<start_of_turn>(model|user)?", "", text)
     text = _BRACKET_NOTE_RX.sub("", text)          # e.g. "_[Consider adding ...]_"
+    text = _STAGE_DIR_RX.sub("", text)             # strip roleplay *smiles* / *hugs* stage directions
     if not allow_emoji:
         text = strip_emoji(text)
     text = text.strip()

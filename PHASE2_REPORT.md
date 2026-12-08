@@ -14,12 +14,13 @@ Phase 2 adds SENRA's perception and voice on top of the Phase 1 core (React + Fa
 
 ```
 mic ──► listener.ts ── speech-to-text (browser) ──┐
-        └─ loudness / pitch / pace → arousal cue ─┤
+        ├─ loudness / pitch / pace → arousal cue ─┤
+        └─ short PCM clip → local wav2vec2 classifier ┤
 camera ─► CameraPip.tsx ── MediaPipe blendshapes ─┤  POST /api/chat {mode, face, speech, interrupted}
           → expression + confidence (local only)  │
 keyboard ─────────────────────────────────────────┘
                  ▼
- pipeline: text emotion (+ sarcasm check) → fusion (face weak, speech → arousal only)
+ pipeline: text emotion (+ sarcasm check) → fusion (face and speech as weak cues)
            → tracker → safety → decision → prompt (spoken style in voice modes) → Gemma
                  ▼ SSE tokens
  speaker.ts: cut into sentences → POST /api/tts per sentence → Web Audio playback → orb level
@@ -46,7 +47,7 @@ keyboard ───────────────────────�
 * The face model runs in the browser at about 7 fps (GPU delegate, falling back to CPU), and frames are never uploaded.
 * SENRA calibrates a neutral baseline from about 8 frames, then scores the deviation towards happy, surprised, sad and tense, with EMA smoothing and a 3-frame hold before the label changes. Jaw opening alone (talking) doesn't count as surprise. The confidence bar is halved in low light.
 * With no face or multiple faces, no cue is sent and the preview says why. Permission-denied and no-camera states are explained in the preview.
-* In fusion, the face is weak evidence (reliability 0.25, confidence capped at 0.35), so it can never override the words. Voice prosody adjusts arousal only.
+* In fusion, the face is weak evidence (reliability 0.25, confidence capped at 0.35). Voice prosody adjusts arousal; an optional local speech classifier supplies weak neutral, joy, sadness or anger evidence when sufficiently confident. Text remains the primary cue.
 
 ### Conversation quality fixes
 The old few-shot examples, which ended almost every reply with a question, were replaced with short, varied, natural examples. Extra fixes:
@@ -57,9 +58,15 @@ The old few-shot examples, which ended almost every reply with a question, were 
 
 ## Tests
 
+### December 2026 check
+
+The current 4B default was run through an isolated five-turn script using the user's example sequence (anxious, seeking relief from low mood, greeting, feeling unwell, seeking relief again). Four turns reached the first visible text in roughly 0.8–1.2 seconds and completed in roughly 1.5–1.9 seconds. The greeting had a 13.2-second first-token outlier. The replies stayed short and relevant but still used some generic reassurance. This is a functional check, not a claim of human-equivalent response quality or a guaranteed latency target.
+
+The local wav2vec2 classifier loaded and classified an eight-second sample clip in about 0.7 seconds on this machine after Python startup. A Chrome/Edge hardware check with a real microphone and webcam remains necessary; the local browser preview could not reach the development server in this environment.
+
 | What | How | Result |
 |---|---|---|
-| Backend unit tests (16) | `python -m unittest tests.test_phase2 tests.test_voice_modes` | pass |
+| Backend unit tests (20) | `python -m unittest discover -s tests -v` | pass |
 | Interruption rules | scripted cases (hmm, uh-huh, "wait, no…", "hold on", echo of own sentence) | 11/12 as expected; the 12th was judged echo, the safe outcome |
 | Scripted conversations | `/api/chat` greeting → bad day → presentation → sarcasm → topic change; good news; voice task | continuity kept, sarcasm → de-escalate, no invented names, spoken answers without lists |
 | Chat mode | browser | works (Phase 1 regression check) |
@@ -79,9 +86,9 @@ The test browser blocks devices, so these must be checked on a real machine in C
 ## Known limitations
 * Speech-to-text needs Chrome or Edge, and audio is processed by the browser vendor's speech service. Firefox and Safari can use Chat and Voice reply but not Talk or dictation.
 * edge-tts is an unofficial use of the Edge read-aloud service. It may change or rate-limit; for a production deployment use ElevenLabs or OpenAI via the env vars.
-* Speech emotion is a prosody-based arousal estimate, not a trained wav2vec2/WavLM classifier.
+* The speech classifier is trained on acted English emotion and has only four broad labels. It may misread individual voices and languages. Low confidence falls back to prosody alone.
 * Another person speaking nearby can still interrupt SENRA (no speaker identification).
-* Response quality is bounded by the 2B Gemma model. A larger Ollama model (`SENRA_LLM_MODEL=gemma3:4b`) is noticeably better if the GPU allows.
+* Response quality remains bounded by the local model. The default is now `gemma3:4b`; it still sometimes produces formulaic phrasing and cannot match a reference video exactly.
 
 ## Phase 3 readiness
 Each `done` event still carries the structured response (speech, tone, emotion, voice parameters, facial expression, gesture, background). `speaker.level()` gives a per-frame loudness for lip-sync or jaw movement, and the camera cue gives a live expression. An avatar can consume all of these without changing the pipeline.

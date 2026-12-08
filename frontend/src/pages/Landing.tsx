@@ -122,7 +122,7 @@ const PIPELINE = [
   { icon: Brain, title: 'Perceive', body: 'A RoBERTa model trained on GoEmotions reads 28 fine-grained emotions from your words, combined with an affective cue lexicon.', tag: 'Text · live' },
   { icon: Layers, title: 'Fuse', body: 'Confidence-aware late fusion blends modalities with your recent emotional history into one state: emotion, intensity, confidence, valence, arousal.', tag: 'Core research' },
   { icon: Compass, title: 'Decide', body: 'The Companion Decision Engine picks a strategy — comfort, ground, de-escalate, celebrate or inform — plus tone, voice style, gesture and environment.', tag: 'Core research' },
-  { icon: Sparkles, title: 'Generate', body: 'A context-aware prompt carries everything upstream to a local Gemma 3n E2B model, which writes the words — the LLM is one module, not the whole system.', tag: 'Local LLM' },
+  { icon: Sparkles, title: 'Generate', body: 'A context-aware prompt carries everything upstream to a local Gemma 3 4B model, which writes the words — the LLM is one module, not the whole system.', tag: 'Local LLM' },
   { icon: SunMoon, title: 'Act', body: 'The Response Controller turns the reply into directives for voice and the environment today, and for an avatar in Phase 3.', tag: 'Actuation' },
 ]
 

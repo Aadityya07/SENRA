@@ -37,6 +37,8 @@ class Voice:
 EDGE_VOICES = [
     Voice("en-US-AvaMultilingualNeural", "Ava", "Warm · American"),
     Voice("en-US-EmmaMultilingualNeural", "Emma", "Bright · American"),
+    Voice("en-US-MichelleNeural", "Michelle", "Soft & Warm · American"),
+    Voice("en-US-AriaNeural", "Aria", "Expressive · American"),
     Voice("en-IN-NeerjaExpressiveNeural", "Neerja", "Expressive · Indian"),
     Voice("en-GB-SoniaNeural", "Sonia", "Calm · British"),
     Voice("en-US-JennyNeural", "Jenny", "Friendly · American"),
@@ -46,6 +48,7 @@ _MD_CODE = re.compile(r"```[\s\S]*?```")
 _MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _URL = re.compile(r"https?://\S+")
 _EMOJI = re.compile("[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F000-\U0001F2FF️‍]+")
+_STAGE_ACTION = re.compile(r"(?<!\*)\*(?!\*)([a-zA-Z][^*\n]{1,60})\*(?!\*)")
 
 
 def speech_text(text: str) -> str:
@@ -54,19 +57,24 @@ def speech_text(text: str) -> str:
     t = _MD_LINK.sub(r"\1", t)
     t = _URL.sub("the link", t)
     t = _EMOJI.sub("", t)
+    t = _STAGE_ACTION.sub("", t)  # never read *smiles* / *hugs* stage directions out loud
     t = re.sub(r"^\s{0,3}(#{1,6}|[-*+]|\d+[.)])\s+", "", t, flags=re.M)  # headings / list markers
     t = re.sub(r"[*_`~|>]+", "", t)
+    t = re.sub(r"\s*[—–]\s*", ", ", t)  # em-dash -> natural spoken breath pause
+    t = re.sub(r"\buhh+\b", "uh", t, flags=re.I)
+    t = re.sub(r"\bumm+\b", "um", t, flags=re.I)
+    t = re.sub(r"\bhmm+\b", "hmm", t, flags=re.I)
     t = re.sub(r"\s*\n+\s*", " ", t)
     t = re.sub(r"\s{2,}", " ", t)
     return t.strip()
 
 
 def prosody(style: dict | None) -> tuple[str, str, str]:
-    """Decision-engine voice parameters → gentle edge-tts rate / pitch / volume."""
+    """Decision-engine voice parameters -> expressive edge-tts rate / pitch / volume."""
     s = style or {}
-    rate = max(-12, min(8, round((float(s.get("rate", 1.0)) - 1.0) * 60)))
-    pitch = max(-4, min(3, round(float(s.get("pitch", 0.0)) * 50)))
-    volume = max(-8, min(4, round((float(s.get("energy", 0.6)) - 0.6) * 20)))
+    rate = max(-20, min(18, round((float(s.get("rate", 1.0)) - 1.0) * 100)))
+    pitch = max(-14, min(14, round(float(s.get("pitch", 0.0)) * 80)))
+    volume = max(-14, min(10, round((float(s.get("energy", 0.6)) - 0.6) * 35)))
     return f"{rate:+d}%", f"{pitch:+d}Hz", f"{volume:+d}%"
 
 

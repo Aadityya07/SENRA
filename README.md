@@ -4,7 +4,7 @@
 
 SENRA is a final-year project (Department of AI & DS, PVGCOE Nashik) that investigates whether an AI that perceives emotional cues — and adapts its words, tone, voice, avatar and environment to them — creates a stronger sense of *emotional presence* than a conventional chatbot.
 
-**This repository contains the Phase 1 conversational core and Phase 2: voice and camera.** SENRA can be used in three modes (chat, voice reply, hands-free talk), speaks with a natural neural female voice, and reads facial expression cues locally in the browser. The text model and **Gemma 3n E2B** run locally. Speech recognition uses the browser's speech service (Chrome / Edge), and the default voice uses Microsoft's online neural voices.
+**This repository contains the Phase 1 conversational core and Phase 2: voice and camera.** SENRA can be used in three modes (chat, voice reply, hands-free talk), speaks with a neural female voice, and reads facial expression cues locally in the browser. Text and speech emotion models and **Gemma 3 4B** run locally. Speech recognition uses the browser's speech service (Chrome / Edge), short microphone clips are classified locally without being stored, and the default voice uses Microsoft's online neural voices.
 
 > SENRA is an AI companion — not a therapist, diagnostic tool or medical service.
 
@@ -33,7 +33,7 @@ Risk Detection (pre) ────── crisis / self-harm / hopelessness detect
 Companion Decision Engine ─ strategy · tone · length · avatar · voice · gesture · environment
   │
   ▼
-Prompt Orchestration ────── structured context → Gemma 3n E2B (Ollama)
+Prompt Orchestration ────── structured context → Gemma 3 4B (Ollama)
   │
   ▼
 Safety Validation (post) ── no human/therapist claims, no diagnosis, no dependency, no method info
@@ -57,7 +57,7 @@ Structured Response + Response Controller → Feedback & Actuation (environment 
 | Risk Detection & Safety Validation | `backend/app/safety/safety_layer.py` | ✅ pre-generation risk + post-generation output validation, Indian helplines |
 | Companion Decision Engine | `backend/app/decision/decision_engine.py` | ✅ intent, strategy, priority, avatar/voice/gesture/background directives |
 | Context-Aware Prompt Orchestration | `backend/app/orchestration/prompt_orchestrator.py` | ✅ companion persona / task persona + history + structured companion briefing |
-| Reasoning Engine (LLM) | `backend/app/llm/adapter.py` | ✅ provider-agnostic adapter, Ollama + Gemma 3n E2B, streaming |
+| Reasoning Engine (LLM) | `backend/app/llm/adapter.py` | ✅ provider-agnostic adapter, Ollama + Gemma 3 4B, streaming |
 | Humanizer | `backend/app/response/humanizer.py` | ✅ removes robotic/therapy-speak phrasing and name overuse, stream-safe |
 | Structured Companion Response / Response Controller | `backend/app/response/response_controller.py` | ✅ speech + tone + voice + expression + gesture + background |
 | Environmental Feedback Engine | `frontend/src/components/Ambient.tsx`, `Orb.tsx` | ✅ slow (~12 s) background transitions, orb colour/motion |
@@ -90,7 +90,7 @@ Internally every turn produces a rich state (never shown to the user unless the 
 | Frontend | React 19 · Vite · TypeScript · Tailwind CSS v4 · Framer Motion · react-markdown |
 | Backend | Python · FastAPI · Server-Sent Events (token streaming) |
 | Text emotion | Hugging Face Transformers · PyTorch · `SamLowe/roberta-base-go_emotions` |
-| LLM | Gemma 3n E2B (`gemma3n:e2b`) via Ollama — local, private, GPU-accelerated (Gemma 2 2B also supported) |
+| LLM | Gemma 3 4B (`gemma3:4b`) via Ollama — local, GPU-accelerated |
 | Voice | `edge-tts` neural voices (Ava, Emma, Neerja, Sonia, Jenny) · optional ElevenLabs / OpenAI TTS |
 | Vision | MediaPipe Face Landmarker (WASM, in-browser) |
 | Speech-to-text | Web Speech API (Chrome / Edge) |
@@ -103,7 +103,7 @@ Internally every turn produces a rich state (never shown to the user unless the 
 **Requirements:** Python 3.10+, Node 18+, [Ollama](https://ollama.com), ~3 GB of disk space. A GPU is recommended (tested on an RTX 4050 6 GB).
 
 ```bat
-setup.bat     :: once — venv, Python deps, emotion model, gemma3n:e2b, npm install
+setup.bat     :: once — venv, Python deps, emotion models, gemma3:4b, npm install
 start.bat     :: launches backend (8000) + frontend (5173) and opens the browser
 ```
 
@@ -125,7 +125,7 @@ Open <http://localhost:5173>. SENRA shows streamed chat text as soon as the mode
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SENRA_LLM_MODEL` | `gemma3n:e2b` | Any Ollama model, e.g. `gemma2:2b`, `gemma3:4b`, `qwen2.5:3b` |
+| `SENRA_LLM_MODEL` | `gemma3:4b` | Any Ollama model, e.g. `gemma3n:e2b`, `qwen2.5:3b` |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama server |
 | `SENRA_LLM_TEMPERATURE` | `0.7` | Sampling temperature (tasks use 0.4, risk turns 0.5) |
 | `SENRA_ENABLE_TRANSFORMER` | `1` | `0` = lexicon-only emotion analysis |

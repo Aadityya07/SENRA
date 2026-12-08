@@ -33,7 +33,7 @@ export type Decision = {
 }
 
 export type FaceCue = { expression: 'happy' | 'surprised' | 'sad' | 'angry' | 'neutral'; confidence: number }
-export type SpeechCue = { arousal: number; confidence: number; label: 'subdued' | 'steady' | 'animated' }
+export type SpeechCue = { arousal: number; confidence: number; label: 'subdued' | 'steady' | 'animated'; emotion?: string; emotion_confidence?: number; scores?: Record<string, number> }
 /** chat: text in/out · voice_reply: typed in, spoken out · voice: spoken in and out */
 export type TurnMode = 'text' | 'voice_reply' | 'voice'
 export type TtsVoice = { id: string; label: string; accent: string }
@@ -132,6 +132,7 @@ export type Health = {
   phase: number
   llm: { provider: string; model: string; reachable: boolean; model_available?: boolean }
   text_emotion: { model: string; status: string }
+  speech_emotion?: { model: string; status: string }
   tts?: { provider: string; default_voice: string }
 }
 
@@ -144,6 +145,11 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  speechEmotion: async (audio: Blob, signal?: AbortSignal) => {
+    const res = await fetch(BASE + '/api/speech/analyze', { method: 'POST', body: audio, signal })
+    if (!res.ok) throw new Error('Speech emotion unavailable')
+    return res.json() as Promise<{ emotion: string; confidence: number; scores: Record<string, number> }>
+  },
   health: () => json<Health>('/api/health'),
   conversations: (uid: string) => json<Conversation[]>(`/api/users/${uid}/conversations`),
   conversation: (uid: string, cid: string) =>

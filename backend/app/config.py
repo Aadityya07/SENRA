@@ -33,10 +33,10 @@ class Settings:
     # --- LLM (Reasoning Engine) -------------------------------------------
     llm_provider: str = os.getenv("SENRA_LLM_PROVIDER", "ollama")
     ollama_url: str = os.getenv("OLLAMA_URL", "http://localhost:11434")
-    llm_model: str = os.getenv("SENRA_LLM_MODEL", "gemma3n:e2b")
+    llm_model: str = os.getenv("SENRA_LLM_MODEL", "gemma3:4b")
     llm_temperature: float = _env_float("SENRA_LLM_TEMPERATURE", 0.7)
     llm_top_p: float = _env_float("SENRA_LLM_TOP_P", 0.9)
-    llm_num_ctx: int = _env_int("SENRA_LLM_NUM_CTX", 8192)
+    llm_num_ctx: int = _env_int("SENRA_LLM_NUM_CTX", 4096)
     llm_keep_alive: str = os.getenv("SENRA_LLM_KEEP_ALIVE", "30m")
 
     # --- Emotion Perception -------------------------------------------------

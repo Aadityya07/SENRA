@@ -15,6 +15,7 @@ from typing import Literal
 from .config import settings
 from .llm.adapter import OllamaAdapter, build_adapter
 from .pipeline import CompanionPipeline
+from .perception.speech_emotion import SpeechEmotionAnalyzer
 from .storage.database import Database
 from .voice.tts import SpeechService, TTSError, build_tts
 
@@ -25,12 +26,14 @@ db = Database(settings.db_path)
 llm = build_adapter()
 pipeline = CompanionPipeline(db, llm)
 speech = SpeechService(build_tts())
+speech_emotion = SpeechEmotionAnalyzer()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     # Load models in the background so the API is available immediately.
     asyncio.get_running_loop().run_in_executor(None, pipeline.text_emotion.load)
+    asyncio.get_running_loop().run_in_executor(None, speech_emotion.load)
     if isinstance(llm, OllamaAdapter):
         asyncio.create_task(llm.warm_up())
     yield
@@ -48,10 +51,13 @@ class FaceCue(BaseModel):
 
 
 class SpeechCue(BaseModel):
-    """Prosody summary of the user's spoken turn (no audio is sent)."""
+    """Prosody summary with optional local speech emotion classification."""
     arousal: float = Field(ge=0, le=1)
     confidence: float = Field(ge=0, le=1)
     label: Literal["subdued", "steady", "animated"] = "steady"
+    emotion: Literal["neutral", "joy", "sadness", "anger"] | None = None
+    emotion_confidence: float | None = Field(default=None, ge=0, le=1)
+    scores: dict[str, float] | None = None
 
 
 class Interruption(BaseModel):
@@ -103,6 +109,7 @@ async def health():
         "tts": {"provider": speech.provider.name, "default_voice": speech.provider.default_voice},
         "llm": await llm.health(),
         "text_emotion": {"model": pipeline.text_emotion.model_name, "status": pipeline.text_emotion.status},
+        "speech_emotion": {"model": "superb/wav2vec2-base-superb-er", "status": speech_emotion.status},
     }
 
 
@@ -132,6 +139,20 @@ async def chat(req: ChatRequest, request: Request):
 
 
 # ------------------------------------------------------------------ voice
+@app.post("/api/speech/analyze")
+async def analyze_speech(request: Request):
+    """Classify a short utterance locally; never store the audio."""
+    data = await request.body()
+    if len(data) > 340_000:
+        raise HTTPException(413, "Audio is too long")
+    try:
+        return await asyncio.to_thread(speech_emotion.analyze_wav, data)
+    except (ValueError, EOFError) as exc:
+        raise HTTPException(400, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc))
+
+
 @app.get("/api/tts/voices")
 async def tts_voices():
     p = speech.provider

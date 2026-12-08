@@ -135,8 +135,8 @@ class EmotionFusionEngine:
         # The most confident modality names the fine-grained state.
         lead = max((r for r in readings if r.modality != "face"), key=lambda r: weights[r.modality], default=readings[0])
         emotion = lead.label
-        if emotion == "neutral" and dominant != "neutral" and dist[dominant] > 0.45:
-            emotion = {"joy": "content", "sadness": "low", "anger": "frustrated",
+        if emotion == "neutral" and dominant != "neutral" and dist[dominant] > 0.20:
+            emotion = {"joy": "happy", "sadness": "sad", "anger": "tense",
                        "fear": "uneasy", "surprise": "surprised", "disgust": "upset"}[dominant]
         # Escalate to "distressed" for strongly negative, high-intensity states.
         intensity = inten / wsum

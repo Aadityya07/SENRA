@@ -1,10 +1,7 @@
-"""Humanizer — deterministic post-processing of LLM phrasing.
+"""Conservative output cleanup for names, placeholders and redundant offers.
 
-Small LLMs fall back on stock "assistant" phrases ("It sounds like…",
-"It's totally understandable…") even when told not to. These rules rewrite
-those phrases into plainer, more human wording. `StreamRewriter` applies the
-same rules to a token stream with a short look-ahead buffer, so the user never
-sees the original phrasing while the reply is streaming.
+Conversation quality belongs in generation. Replacing arbitrary clauses
+after generation can damage grammar and change the meaning of a reply.
 """
 from __future__ import annotations
 
@@ -20,32 +17,10 @@ def _cap(s: str) -> str:
 
 
 RULES: list[Rule] = [
-    # Leaked template placeholders, e.g. "Thanks, [user's name]."
+    # Remove leaked placeholders only. Rewriting clauses such as "It sounds
+    # like something is wrong" into "That's something is wrong" corrupts
+    # grammar and changes uncertainty into an assertion.
     (re.compile(r",?\s*\[(?:the\s+)?(?:user'?s?\s+)?name\]", re.I), ""),
-    # "It sounds like you're going through…" -> "You're going through…"
-    (re.compile(r"\bIt sounds like (you're|you are|you've|you have|you|this|that|it|things|everything)\b"),
-     lambda m: _cap(m.group(1))),
-    (re.compile(r"\bit sounds like (you're|you are|you've|you have|you|this|that|it|things|everything)\b"),
-     lambda m: m.group(1)),
-    (re.compile(r"\bIt sounds like\b"), "That's"),
-    (re.compile(r"\bit sounds like\b"), "that's"),
-    (re.compile(r"\bI hear you saying that\b"), "I'm really listening"),
-    (re.compile(r"\bI hear (?:that )?you(?:'re| are)\b"), "you're"),
-    (re.compile(r"\bI hear (?:that )?you\b(?=\s+\w+ed\b)"), "you"),
-    (re.compile(r"\bI hear you\.\s*"), "I'm right here with you. "),
-    (re.compile(r"\bI hear you,\s*"), ""),
-    (re.compile(r"\bI (?:can )?(?:totally |completely )?understand how\b"), "I can only imagine how"),
-    # "It's totally understandable that/why X" -> "No wonder X"
-    (re.compile(r"\bIt[’']s (?:totally |completely |perfectly |so )?understandable (?:that|why) "), "No wonder "),
-    (re.compile(r"\bIt[’']s (?:totally |completely |perfectly |so )?understandable to\b"), "It makes so much sense to"),
-    (re.compile(r"\bit[’']s (?:totally |completely |perfectly |so )?understandable (?:that|why) "), "no wonder "),
-    # Therapy-speak
-    (re.compile(r",?\s*(?:and|which is) (?:that[’']s |that is )?(?:totally |completely )?valid\b"), ""),
-    (re.compile(r"\breal and valid\b"), "real"),
-    (re.compile(r"\bIt[’']s important to remember (?:that )?(\w)"), lambda m: m.group(1).upper()),
-    # Drop lecture-y "Remember," and robotic "As an AI," sentence openers.
-    (re.compile(r"\b(?:Remember|Just remember),\s+(\w)"), lambda m: m.group(1).upper()),
-    (re.compile(r"\bAs an AI(?: language model)?,\s+(\w)"), lambda m: m.group(1).upper()),
 ]
 
 # Rewrites above can leave "you" at the start of a sentence in lower case.
@@ -103,11 +78,18 @@ def strip_trailing_offer(text: str) -> str:
     return out if len(out.strip()) >= 20 else text
 
 
+# Pet names that make a 4B model sound unnatural or theatrical.
+_PET_NAME = re.compile(r",?\s*\b(?:darling|sweetheart|honey|sweetie|babe|my dear)\b\s*,?", re.I)
+
+
 def humanize(text: str, name: str | None = None) -> str:
     text = text.replace("▁", " ")  # SentencePiece whitespace leaking from the tokenizer
     text = re.sub(r"(?<=[^\s]) {2,}(?=[^\s])", " ", text)
     for rx, repl in RULES:
         text = rx.sub(repl, text)
+    text = _PET_NAME.sub(" ", text)
+    text = re.sub(r"\s+([,.!?—])", r"\1", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
     if name:
         text = _fix_name(text, name)
     else:
