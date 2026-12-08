@@ -93,8 +93,10 @@ class OllamaAdapter(LLMAdapter):
         """Load the model into GPU memory so the first reply is fast."""
         try:
             await self._client.post(f"{self.base_url}/api/generate",
-                                    json={"model": self.model, "prompt": "", "keep_alive": settings.llm_keep_alive},
-                                    timeout=120.0)
+                                    json={"model": self.model, "prompt": "Hi", "stream": False,
+                                          "keep_alive": settings.llm_keep_alive,
+                                          "options": {"num_predict": 1, "num_ctx": settings.llm_num_ctx}},
+                                    timeout=60.0)
         except Exception as exc:  # pragma: no cover
             log.warning("LLM warm-up failed: %s", exc)
 

@@ -122,8 +122,8 @@ const PIPELINE = [
   { icon: Brain, title: 'Perceive', body: 'A RoBERTa model trained on GoEmotions reads 28 fine-grained emotions from your words, combined with an affective cue lexicon.', tag: 'Text · live' },
   { icon: Layers, title: 'Fuse', body: 'Confidence-aware late fusion blends modalities with your recent emotional history into one state: emotion, intensity, confidence, valence, arousal.', tag: 'Core research' },
   { icon: Compass, title: 'Decide', body: 'The Companion Decision Engine picks a strategy — comfort, ground, de-escalate, celebrate or inform — plus tone, voice style, gesture and environment.', tag: 'Core research' },
-  { icon: Sparkles, title: 'Generate', body: 'A context-aware prompt carries everything upstream to a local Gemma 2 (2B) model, which writes the words — the LLM is one module, not the whole system.', tag: 'Local LLM' },
-  { icon: SunMoon, title: 'Act', body: 'The Response Controller turns the reply into directives for the environment today, and for voice and avatar in the next phases.', tag: 'Actuation' },
+  { icon: Sparkles, title: 'Generate', body: 'A context-aware prompt carries everything upstream to a local Gemma 3n E2B model, which writes the words — the LLM is one module, not the whole system.', tag: 'Local LLM' },
+  { icon: SunMoon, title: 'Act', body: 'The Response Controller turns the reply into directives for voice and the environment today, and for an avatar in Phase 3.', tag: 'Actuation' },
 ]
 
 const PRINCIPLES = [
@@ -135,7 +135,7 @@ const PRINCIPLES = [
 
 const PHASES = [
   { n: '01', title: 'Chat & emotional intelligence', status: 'Live now', items: ['Text emotion perception', 'Emotion fusion & trend tracking', 'Emotional memory (opt-in)', 'Decision engine + local LLM', 'Safety & crisis escalation'], active: true, icon: MessageCircle },
-  { n: '02', title: 'Voice & camera', status: 'Next', items: ['faster-whisper speech recognition', 'Speech emotion (wav2vec2 / WavLM)', 'Facial emotion (MediaPipe + DeepFace)', 'Multimodal fusion', 'Emotion-adaptive TTS'], active: false, icon: Camera },
+  { n: '02', title: 'Voice & camera', status: 'Live now', items: ['Browser speech recognition', 'Voice energy, pitch and pace cues', 'On-device MediaPipe facial cues', 'Confidence-aware multimodal fusion', 'Emotion-adaptive neural voice'], active: true, icon: Camera },
   { n: '03', title: 'Embodied avatar', status: 'Final', items: ['VRM avatar in Unity', 'Lip-sync with uLipSync', 'Expressions, gaze & gestures', 'Idle micro-movements', 'Environment lighting'], active: false, icon: AudioLines },
 ]
 
@@ -227,7 +227,7 @@ export default function Landing() {
             className="mb-5 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-[12px] text-amber-200/90 backdrop-blur"
           >
             <span className="h-1.5 w-1.5 rounded-full bg-amber-300 shadow-[0_0_10px_#fcd34d]" />
-            Emotion-aware AI companion · Phase 1 live
+            Emotion-aware AI companion · Voice and camera available
           </motion.span>
           <motion.h1
             initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.8, delay: 0.1 }}
@@ -330,7 +330,7 @@ export default function Landing() {
         <SectionHead
           kicker="Three-phase roadmap"
           title={<>First the <em>brain</em>. Then the senses. Then the body.</>}
-          body="Phase 1 establishes conversation quality, emotional response quality, safety and context — the foundation every later phase builds on."
+          body="The conversational core and voice and camera interaction are available now. The embodied avatar is planned for Phase 3."
         />
         <div className="mt-14 grid gap-4 lg:grid-cols-3">
           {PHASES.map((p) => (
@@ -356,7 +356,7 @@ export default function Landing() {
 
         <div className="mt-20 flex flex-col items-center text-center">
           <h3 className="font-serif text-[40px] leading-tight sm:text-[52px]">Ready when you are.</h3>
-          <p className="mt-3 max-w-md text-white/60">Runs privately on your own machine. No account, no tracking — just a conversation.</p>
+          <p className="mt-3 max-w-md text-white/60">The language model runs locally. Voice recognition uses your browser’s speech service, and neural speech uses an online provider.</p>
           <Link to="/chat" className="btn-orb mt-7 inline-flex items-center gap-2 rounded-full px-7 py-3.5 text-sm font-medium">
             Start a conversation <ArrowRight className="h-4 w-4" />
           </Link>

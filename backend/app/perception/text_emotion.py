@@ -19,6 +19,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..config import settings
 
@@ -192,10 +193,15 @@ class TextEmotionAnalyzer:
                 return
             try:
                 self.status = "loading"
+                # Setup downloads this model ahead of time. Resolve the cached
+                # snapshot locally so a disconnected laptop does not spend its
+                # first turn waiting for Hugging Face network retries.
+                from huggingface_hub import snapshot_download
                 from transformers import pipeline  # heavy import, keep lazy
 
+                model_path = self.model_name if Path(self.model_name).exists() else snapshot_download(self.model_name, local_files_only=True)
                 self._pipe = pipeline(
-                    "text-classification", model=self.model_name, top_k=None,
+                    "text-classification", model=model_path, top_k=None,
                     truncation=True, max_length=256, device=-1,
                 )
                 self._pipe("warm up")

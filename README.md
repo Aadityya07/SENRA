@@ -119,7 +119,7 @@ cd frontend
 npm run dev
 ```
 
-Open <http://localhost:5173>. The first reply after a cold start takes a few extra seconds while Gemma loads onto the GPU. Afterwards SENRA shows a 2-second "thinking" phase (`THINKING_MS` in `frontend/src/pages/Chat.tsx`), then streams the reply.
+Open <http://localhost:5173>. SENRA shows streamed chat text as soon as the model produces it. A cold local model can still take longer to load; the backend warms Gemma in the background at startup, and actual inference speed depends on available GPU memory and other running apps.
 
 ### Configuration (environment variables)
 

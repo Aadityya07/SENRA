@@ -37,10 +37,7 @@ type UIMessage = {
   voice?: VoiceStyle
 }
 
-/** How long SENRA visibly "thinks" before its reply starts to appear (chat mode). */
-const THINKING_MS = 2000
-/** Typing effect: characters revealed per tick, and tick length (≈ 200 chars/s). */
-const TYPE_CHARS_PER_TICK = 5
+/** Batch streamed text into a single paint without adding artificial latency. */
 const TYPE_TICK_MS = 25
 
 const TURN_MODE: Record<Mode, TurnMode> = { chat: 'text', listen: 'voice_reply', talk: 'voice' }
@@ -257,9 +254,8 @@ export default function Chat() {
       }
     }
 
-    // Chat mode: SENRA takes a moment before it starts to answer. Tokens are
-    // queued and then "typed" out at a steady pace.
-    let thinking = !voiceOut
+    // Show the first available words immediately. Batching only limits React
+    // renders; it must not hold a reply behind a simulated thinking pause.
     let streamEnded = false
     let queue = ''
     let doneData: Done | null = null
@@ -269,12 +265,9 @@ export default function Chat() {
     else {
       const typer = setInterval(() => {
         if (turnSeq !== turnSeqRef.current) { clearInterval(typer); finishTyping(); return }
-        if (thinking) return
         if (queue) {
-          // Speed up gently when a long backlog is waiting.
-          const n = Math.max(TYPE_CHARS_PER_TICK, Math.ceil(queue.length / 120))
-          const piece = queue.slice(0, n)
-          queue = queue.slice(n)
+          const piece = queue
+          queue = ''
           setOrbMode('speaking')
           patch((m) => ({ ...m, content: m.content + piece }))
         } else if (streamEnded) {
@@ -282,11 +275,9 @@ export default function Chat() {
           finishTyping()
         }
       }, TYPE_TICK_MS)
-      setTimeout(() => { thinking = false }, THINKING_MS)
     }
     ctrl.signal.addEventListener('abort', () => {
       // Stop pressed: show what has arrived immediately.
-      thinking = false
       if (queue) {
         const rest = queue
         queue = ''
